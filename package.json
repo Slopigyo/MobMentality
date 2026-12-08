@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Local, read-only Beefweb connection and source-playlist experiment",
+  "description": "Local party policy simulator with opt-in Beefweb playback preparation",
   "engines": {
     "node": ">=24"
   },
@@ -11,6 +11,6 @@
     "start": "node src/server.js",
     "test": "node --test",
     "test:browser": "node scripts/browser-smoke.js",
-    "check": "node --check src/server.js && node --check src/beefweb.js && node --check web/app.js && node --check scripts/browser-smoke.js"
+    "check": "node --check src/server.js && node --check src/beefweb.js && node --check src/catalog.js && node --check src/simulator.js && node --check src/quick-party.js && node --check src/playback.js && node --check web/app.js && node --check scripts/browser-smoke.js"
   }
 }

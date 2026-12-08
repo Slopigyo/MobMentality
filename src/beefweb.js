@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import dns from 'node:dns';
 import http from 'node:http';
 import https from 'node:https';
@@ -5,10 +6,15 @@ import { isIP } from 'node:net';
 
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_PLAYLISTS = 10_000;
+const MAX_PLAYLIST_ITEMS = 100_000;
+const MAX_PLAY_QUEUE_ITEMS = 10_000;
+const PLAYLIST_ITEM_COLUMNS = ['$meta(artist)', '$meta(title)', '$meta(genre)', '%length_seconds%', '%path%'];
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
 const ERRORS = Object.freeze({
   INVALID_ADDRESS: [400, 'Use a loopback or private LAN HTTP or HTTPS address.'],
   INVALID_CREDENTIALS: [400, 'Supply a valid Beefweb username and password.'],
+  INVALID_PLAYLIST_REQUEST: [400, 'Select a valid playlist and request 1 to 100 items within the first 100000 entries.'],
+  INVALID_WRITE_REQUEST: [400, 'Supply valid inputs for the dedicated output playlist operation.'],
   BEEFWEB_AUTHENTICATION_FAILED: [401, 'Beefweb rejected the credentials.'],
   BEEFWEB_FORBIDDEN: [403, 'Beefweb denied access.'],
   CONNECTION_CLOSED: [409, 'The Beefweb connection is closed.'],
@@ -142,6 +148,14 @@ function validString(value, maxLength, allowEmpty = false) {
     && (allowEmpty || value.trim().length > 0) && !CONTROL_CHARACTERS.test(value);
 }
 
+function validPlaylistId(value) {
+  return validString(value, 256) && value.isWellFormed() && value !== '.' && value !== '..';
+}
+
+function validItemIndex(value) {
+  return Number.isSafeInteger(value) && value >= 0 && value < MAX_PLAYLIST_ITEMS;
+}
+
 function invalidResponse() {
   throw new BeefwebError('BEEFWEB_INVALID_RESPONSE');
 }
@@ -158,6 +172,77 @@ function readPlayer(payload) {
   return { name, version, pluginVersion };
 }
 
+function readPlaybackState(payload) {
+  readPlayer(payload);
+  const { playbackState, activeItem, options, permissions } = payload.player;
+  if (!['stopped', 'paused', 'playing'].includes(playbackState)
+    || !isRecord(permissions) || typeof permissions.changePlaylists !== 'boolean'
+    || !Array.isArray(options) || !options.every(isRecord)) {
+    invalidResponse();
+  }
+  const orders = options.filter((option) => option.id === 'playbackOrder');
+  const stops = options.filter((option) => option.id === 'stopAfterCurrentTrack');
+  if (orders.length !== 1 || stops.length !== 1) invalidResponse();
+  const order = orders[0];
+  const stop = stops[0];
+  if (order.type !== 'enum' || !Array.isArray(order.enumNames)
+    || order.enumNames.length === 0 || order.enumNames.length > 100
+    || !order.enumNames.every((name) => validString(name, 256) && name.isWellFormed())
+    || !Number.isSafeInteger(order.value) || order.value < 0 || order.value >= order.enumNames.length
+    || stop.type !== 'bool' || typeof stop.value !== 'boolean') {
+    invalidResponse();
+  }
+  // Deprecated fields cannot override or contradict the authoritative named options.
+  const { player } = payload;
+  if ((Object.hasOwn(player, 'playbackMode') && player.playbackMode !== order.value)
+    || (Object.hasOwn(player, 'playbackModes') && (!Array.isArray(player.playbackModes)
+      || player.playbackModes.length !== order.enumNames.length
+      || !player.playbackModes.every((name, index) => name === order.enumNames[index])))) {
+    invalidResponse();
+  }
+  let projectedItem = null;
+  if (playbackState !== 'stopped') {
+    if (!isRecord(activeItem) || !validPlaylistId(activeItem.playlistId)
+      || !validItemIndex(activeItem.index)) {
+      invalidResponse();
+    }
+    projectedItem = { playlistId: activeItem.playlistId, index: activeItem.index };
+  }
+  return {
+    playbackState,
+    activeItem: projectedItem,
+    playbackOrder: order.enumNames[order.value],
+    stopAfterCurrent: stop.value,
+    canChangePlaylists: permissions.changePlaylists,
+  };
+}
+
+function readPlayQueue(payload) {
+  if (!isRecord(payload) || !Array.isArray(payload.playQueue)
+    || payload.playQueue.length > MAX_PLAY_QUEUE_ITEMS) {
+    invalidResponse();
+  }
+  return payload.playQueue.map((item) => {
+    if (!isRecord(item) || !validPlaylistId(item.playlistId) || !validItemIndex(item.itemIndex)
+      || !Number.isSafeInteger(item.playlistIndex) || item.playlistIndex < 0) {
+      invalidResponse();
+    }
+    return { playlistId: item.playlistId, itemIndex: item.itemIndex };
+  });
+}
+
+function readPlaylistInfo(playlist) {
+  if (!isRecord(playlist)) invalidResponse();
+  const { id, index, title, itemCount, totalTime, isCurrent } = playlist;
+  if (!validString(id, 256) || !validString(title, 4096, true)
+    || !Number.isSafeInteger(index) || index < 0 || typeof isCurrent !== 'boolean'
+    || !Number.isSafeInteger(itemCount) || itemCount < 0
+    || !Number.isFinite(totalTime) || totalTime < 0) {
+    invalidResponse();
+  }
+  return { id, title, itemCount, totalTime };
+}
+
 function readPlaylists(payload) {
   if (!isRecord(payload) || !Array.isArray(payload.playlists)
     || payload.playlists.length > MAX_PLAYLISTS) {
@@ -165,17 +250,54 @@ function readPlaylists(payload) {
   }
   const ids = new Set();
   return payload.playlists.map((playlist) => {
-    if (!isRecord(playlist)) invalidResponse();
-    const { id, index, title, itemCount, totalTime, isCurrent } = playlist;
-    if (!validString(id, 256) || !validString(title, 4096, true)
-      || !Number.isSafeInteger(index) || index < 0 || typeof isCurrent !== 'boolean'
-      || !Number.isSafeInteger(itemCount) || itemCount < 0
-      || !Number.isFinite(totalTime) || totalTime < 0 || ids.has(id)) {
-      invalidResponse();
-    }
-    ids.add(id);
-    return { id, title, itemCount, totalTime };
+    const projected = readPlaylistInfo(playlist);
+    if (ids.has(projected.id)) invalidResponse();
+    ids.add(projected.id);
+    return projected;
   });
+}
+
+function readPathHash(value) {
+  if (!validString(value, 32_768, true) || !value.isWellFormed()) invalidResponse();
+  // Do not trim, case-fold or normalize paths: only the exact missing markers are special.
+  return value === '' || value === '?' ? null : createHash('sha256').update(value, 'utf8').digest('hex');
+}
+
+function readPlaylistItems(payload, count) {
+  if (!isRecord(payload) || !isRecord(payload.playlistItems)) invalidResponse();
+  const { offset, totalCount, items } = payload.playlistItems;
+  if (!Number.isSafeInteger(offset) || offset < 0
+    || !Number.isSafeInteger(totalCount) || totalCount < 0
+    || !Array.isArray(items) || items.length > count) {
+    invalidResponse();
+  }
+  return {
+    offset,
+    totalCount,
+    items: items.map((item) => {
+      if (!isRecord(item) || !Array.isArray(item.columns) || item.columns.length !== 5) {
+        invalidResponse();
+      }
+      const pathHash = readPathHash(item.columns[4]);
+      const metadata = item.columns.slice(0, 4);
+      if (!metadata.every((column) => validString(column, 1024, true))) invalidResponse();
+      const [artist, title, genre, duration] = metadata.map((column) => {
+        const trimmed = column.trim();
+        return trimmed === '?' ? '' : trimmed;
+      });
+      let durationSeconds = null;
+      if (duration !== '') {
+        // Decimal numeric notation only; Number alone would also accept hex/binary strings.
+        if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/u.test(duration)) {
+          invalidResponse();
+        }
+        const seconds = Number(duration);
+        if (!Number.isFinite(seconds) || seconds < 0) invalidResponse();
+        if (seconds > 0) durationSeconds = seconds;
+      }
+      return { artist, title, genre, durationSeconds, pathHash };
+    }),
+  };
 }
 
 function makeClient(target, pinned, authorization, timeoutMs) {
@@ -185,7 +307,7 @@ function makeClient(target, pinned, authorization, timeoutMs) {
   const pending = new Set();
   let closed = false;
 
-  function get(path, project) {
+  function sendRequest(method, path, project, body, expectedStatus = 200) {
     if (closed) return Promise.reject(new BeefwebError('CONNECTION_CLOSED'));
     return new Promise((resolve, reject) => {
       let request;
@@ -219,11 +341,17 @@ function makeClient(target, pinned, authorization, timeoutMs) {
       pending.add(cancel);
 
       try {
+        const encodedBody = body === undefined ? undefined : JSON.stringify(body);
+        const headers = { Accept: 'application/json', Authorization: authorization };
+        if (encodedBody !== undefined) {
+          headers['Content-Type'] = 'application/json';
+          headers['Content-Length'] = Buffer.byteLength(encodedBody);
+        }
         request = transport.request({
           protocol: target.protocol,
           hostname: target.hostname,
           port: target.port || undefined,
-          method: 'GET',
+          method,
           path,
           agent,
           family: pinned.family,
@@ -234,7 +362,7 @@ function makeClient(target, pinned, authorization, timeoutMs) {
           },
           // Preserve the original hostname for Host, SNI and certificate identity checks.
           rejectUnauthorized: true,
-          headers: { Accept: 'application/json', Authorization: authorization },
+          headers,
         }, (incoming) => {
           response = incoming;
           response.on('error', () => finish(new BeefwebError('BEEFWEB_INVALID_RESPONSE')));
@@ -253,14 +381,16 @@ function makeClient(target, pinned, authorization, timeoutMs) {
             finish(new BeefwebError('BEEFWEB_REDIRECT'));
             return;
           }
-          if (status !== 200) {
+          if (status !== expectedStatus) {
             finish(new BeefwebError('BEEFWEB_ERROR'));
             return;
           }
           const length = response.headers['content-length'];
           const encoding = response.headers['content-encoding'];
           if ((length !== undefined && (!/^\d+$/u.test(length) || Number(length) > MAX_BODY_BYTES))
-            || (encoding !== undefined && encoding.toLowerCase() !== 'identity')) {
+            || (encoding !== undefined && encoding.toLowerCase() !== 'identity')
+            || (expectedStatus === 204 && ((length !== undefined && Number(length) !== 0)
+              || response.headers['transfer-encoding'] !== undefined))) {
             finish(new BeefwebError('BEEFWEB_INVALID_RESPONSE'));
             return;
           }
@@ -268,7 +398,7 @@ function makeClient(target, pinned, authorization, timeoutMs) {
           response.on('data', (chunk) => {
             if (settled || expired()) return;
             bytes += chunk.length;
-            if (bytes > MAX_BODY_BYTES) {
+            if (bytes > MAX_BODY_BYTES || (expectedStatus === 204 && bytes !== 0)) {
               finish(new BeefwebError('BEEFWEB_INVALID_RESPONSE'));
               return;
             }
@@ -278,6 +408,10 @@ function makeClient(target, pinned, authorization, timeoutMs) {
             if (settled || expired()) return;
             if (!response.complete) {
               finish(new BeefwebError('BEEFWEB_INVALID_RESPONSE'));
+              return;
+            }
+            if (expectedStatus === 204) {
+              finish(null, undefined);
               return;
             }
             let value;
@@ -296,7 +430,7 @@ function makeClient(target, pinned, authorization, timeoutMs) {
           socket.destroy();
           finish(new BeefwebError('BEEFWEB_ERROR'));
         });
-        request.end();
+        request.end(encodedBody);
       } catch {
         finish(new BeefwebError('BEEFWEB_ERROR'));
       }
@@ -306,15 +440,51 @@ function makeClient(target, pinned, authorization, timeoutMs) {
   return Object.freeze({
     address: target.address,
     getPlayer() {
-      return get('/api/player', readPlayer);
+      return sendRequest('GET', '/api/player', readPlayer);
+    },
+    getPlaybackState() {
+      return sendRequest('GET', '/api/player', readPlaybackState);
+    },
+    getPlayQueue() {
+      return sendRequest('GET', '/api/playqueue', readPlayQueue);
     },
     getPlaylists() {
-      return get('/api/playlists', readPlaylists);
+      return sendRequest('GET', '/api/playlists', readPlaylists);
+    },
+    async getPlaylistItems(playlistId, offset, count) {
+      if (!validPlaylistId(playlistId) || !Number.isSafeInteger(offset) || offset < 0
+        || !Number.isSafeInteger(count) || count < 1 || count > 100 || offset + count > MAX_PLAYLIST_ITEMS) {
+        throw new BeefwebError('INVALID_PLAYLIST_REQUEST');
+      }
+      const query = new URLSearchParams({ columns: PLAYLIST_ITEM_COLUMNS.join(',') });
+      return sendRequest('GET', `/api/playlists/${encodeURIComponent(playlistId)}/items/${offset}:${count}?${query}`,
+        (payload) => readPlaylistItems(payload, count));
+    },
+    async createOutputPlaylist(title) {
+      if (typeof title !== 'string' || !/^MobMentality - [a-f0-9]{16}$/u.test(title)
+        || CONTROL_CHARACTERS.test(title)) {
+        throw new BeefwebError('INVALID_WRITE_REQUEST');
+      }
+      return sendRequest('POST', '/api/playlists/add', readPlaylistInfo, { title, setCurrent: false });
+    },
+    async copyPlaylistItem(sourceId, targetId, index) {
+      if (!validPlaylistId(sourceId) || !validPlaylistId(targetId)
+        || sourceId === targetId || !validItemIndex(index)) {
+        throw new BeefwebError('INVALID_WRITE_REQUEST');
+      }
+      // Beefweb sorts multi-index selections, so each call must copy exactly one preview item.
+      return sendRequest('POST', `/api/playlists/${encodeURIComponent(sourceId)}/${encodeURIComponent(targetId)}/items/copy`,
+        undefined, { items: [index], targetIndex: -1 }, 204);
+    },
+    async startPlaylist(playlistId) {
+      if (!validPlaylistId(playlistId)) throw new BeefwebError('INVALID_WRITE_REQUEST');
+      return sendRequest('POST', `/api/player/play/${encodeURIComponent(playlistId)}/0`, undefined, undefined, 204);
     },
     dispose() {
       if (closed) return;
       closed = true;
       authorization = undefined;
+      // Cancellation cannot roll back writes that the player has already accepted.
       for (const cancel of pending) cancel();
       agent.destroy();
     },

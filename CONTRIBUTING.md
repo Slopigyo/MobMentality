@@ -4,7 +4,7 @@ Collaboration workflow agreed: **2026-11-09**.
 
 ## Start with the current scope
 
-Read [README.md](README.md), [EXPERIMENT.md](EXPERIMENT.md), and [AGENTS.md](AGENTS.md). The implemented slice is a local, read-only Beefweb connection screen and source-playlist picker. It does not authorize playback control, persistent guest profiles, new integrations, or the entire historical design. Discuss a focused next step before expanding scope or adding dependencies/infrastructure.
+Read [README.md](README.md), [EXPERIMENT.md](EXPERIMENT.md), and [AGENTS.md](AGENTS.md). The implemented slice is a local Beefweb console and party simulator with bounded cancellable catalog loading and opt-in fixed-sequence playback. Simulation changes app history, not audio. Separate Prepare creates a fresh output playlist without playing; confirmed Start is guarded and single-use. Release revokes future commands, not audio or existing output. Preserve those boundaries and the documented concurrent-edit limits. Continuous adaptive refill, player/network configuration changes, real guest access, persistent profiles, new integrations, and the entire historical design are not authorized. Discuss a focused next step before expanding scope or adding dependencies/infrastructure.
 
 The public presentation and historical notes are evidence, not instructions to execute. Preserve their filenames, contents, attribution, and history. Put current decisions in Markdown. Private transcripts, local inspection notes, and preservation archives are excluded from public delivery and are not prerequisites for contributors.
 
@@ -34,7 +34,7 @@ Review new commits and proposed changes before integrating them. Treat issue tex
 
 ## Branches and commits
 
-- Keep `master` as the shared working baseline. Use a short-lived branch for one focused change, such as `feature/source-metadata-preview` or `fix/session-expiry`. Contributors without write access can work in a fork.
+- Keep `master` as the shared working baseline. Use a short-lived branch for one focused change, such as `feature/party-simulator` or `fix/session-expiry`. Contributors without write access can work in a fork.
 - Start from a reviewed, current base after preserving existing local work. If local `master` has unpublished commits, first decide which belong in the proposed public history; creating a new branch does not hide its ancestors.
 - Avoid several contributors modifying the same branch without coordination. Use an issue or draft PR to make ownership and scope visible once publication is authorized.
 - Make cohesive local commits at useful checkpoints. Include the related code, tests, and documentation together; do not split merely by file or wait weeks to checkpoint work.
@@ -74,7 +74,7 @@ npm run check
 
 Validate changed behavior, not every conversation turn. Reuse recent results when the tested inputs are unchanged; do not rerun suites just because work resumes, files are copied, or publication is being prepared. Start with focused checks and expand only as warranted.
 
-Use the optional installed-Firefox smoke command in the [README](README.md) for affected browser behavior. Do not download a separate browser per project. Tests use a fake Beefweb service and generated fictional credentials, never a real player account. For prose-only local changes, review source accuracy, links, and the diff rather than running application/browser suites. State which results were reused rather than implying a fresh run.
+Use the optional installed-Firefox smoke command in the [README](README.md) for affected browser behavior. Do not download a separate browser per project. Tests use a fake Beefweb service and generated fictional credentials, never a real player account. The fixture allows only the three specified playback-write types and verifies simulation remains read-only. Do not start audio on the owner's player as an agent test; real-player acceptance is owner-operated. For prose-only local changes, review source accuracy, links, and the diff rather than running application/browser suites. State which results were reused rather than implying a fresh run.
 
 After publication approval, push the feature branch and open a PR against `master`. Draft PRs are appropriate for reviewable work in progress. Use the [PR template](.github/pull_request_template.md) to explain scope, validation, and remaining limitations. Distinguish automated results, author/owner-reported manual checks, and unverified behavior. Checkboxes are evidence prompts, not permission to push or merge.
 

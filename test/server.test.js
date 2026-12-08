@@ -5,6 +5,15 @@ import { randomBytes } from 'node:crypto';
 import { createApp } from '../src/server.js';
 
 const player = { name: 'foobar2000', version: '1.6.18', pluginVersion: '0.10' };
+const metadataColumns = new URLSearchParams({ columns: ['$meta(artist)', '$meta(title)', '$meta(genre)', '%length_seconds%', '%path%'].join(',') }).toString();
+const playlistItems = {
+  p1: [
+    { columns: ['Aurora', 'First light', 'Chill', '180', 'C:\\Fictional\\one.flac'] },
+    { columns: ['Pulse', 'Night drive', 'Dance', '200', 'C:\\Fictional\\two.flac'] },
+    { columns: ['Aurora', '<img src=x onerror=alert(1)>', 'Rock', '220', 'C:\\Fictional\\three.flac'] },
+  ],
+  p2: [{ columns: ['Other artist', 'Other song', '', '180', 'C:\\Fictional\\other.flac'] }],
+};
 const playlists = [
   { id: 'p1', index: 0, title: 'Fictional source', itemCount: 3, totalTime: 600, isCurrent: true },
   { id: 'empty', index: 1, title: 'Empty source', itemCount: 0, totalTime: 0, isCurrent: false },
@@ -27,8 +36,14 @@ async function fixture(t, options = {}) {
   const username = `fixture-${randomBytes(8).toString('hex')}`;
   const password = randomBytes(24).toString('hex');
   const authorization = `Basic ${Buffer.from(`${username}:${password}`).toString('base64')}`;
-  const state = { requests: [], playlists: structuredClone(playlists), status: 200 };
-  const upstream = http.createServer((request, response) => {
+  const state = { requests: [], playlists: structuredClone(playlists), items: structuredClone(playlistItems), status: 200, itemStatus: 200 };
+  state.playback = { playbackState: 'stopped', activeItem: null, permissions: { changePlaylists: true }, options: [
+    { id: 'playbackOrder', type: 'enum', value: 0, enumNames: ['Default', 'Shuffle (tracks)'] },
+    { id: 'stopAfterCurrentTrack', type: 'bool', value: false },
+  ] };
+  state.queue = [];
+  state.outputCount = 0;
+  const upstream = http.createServer(async (request, response) => {
     state.requests.push({ method: request.method, path: request.url });
     if (request.headers.authorization !== authorization) {
       response.writeHead(401); response.end('Do not relay upstream error details'); return;
@@ -37,13 +52,60 @@ async function fixture(t, options = {}) {
       response.writeHead(state.status); response.end('Do not relay upstream error details'); return;
     }
     response.setHeader('Content-Type', 'application/json');
-    if (request.method !== 'GET') {
-      response.writeHead(500); response.end();
+    if (request.method === 'POST') {
+      try {
+        const chunks = [];
+        for await (const chunk of request) chunks.push(chunk);
+        const text = Buffer.concat(chunks).toString();
+        const body = text ? JSON.parse(text) : null;
+        state.requests.at(-1).body = body;
+        if (request.url === '/api/playlists/add') {
+          assert.match(body.title, /^MobMentality - [a-f0-9]{16}$/u);
+          assert.deepEqual(Object.keys(body).sort(), ['setCurrent', 'title']);
+          assert.equal(body.setCurrent, false);
+          const id = `out-${++state.outputCount}`;
+          const output = { id, index: state.playlists.length, title: body.title, itemCount: 0, totalTime: 0, isCurrent: false };
+          state.playlists.push(output);
+          state.items[id] = [];
+          response.end(JSON.stringify(output));
+        } else {
+          const copy = /^\/api\/playlists\/(p1|p2)\/(out-\d+)\/items\/copy$/u.exec(request.url);
+          const start = /^\/api\/player\/play\/(out-\d+)\/0$/u.exec(request.url);
+          if (copy && state.items[copy[2]]) {
+            assert.equal(body.targetIndex, -1);
+            assert.equal(body.items.length, 1);
+            const item = state.items[copy[1]][body.items[0]];
+            assert.ok(item);
+            await state.beforeCopy?.();
+            state.items[copy[2]].push(structuredClone(item));
+            state.playlists.find((list) => list.id === copy[2]).itemCount += 1;
+          } else if (start && state.items[start[1]]?.length) {
+            assert.equal(body, null);
+            state.playback.playbackState = 'playing';
+            state.playback.activeItem = { playlistId: start[1], index: 0 };
+          } else throw new Error('Unexpected fixture write');
+          response.writeHead(204).end();
+        }
+      } catch { response.writeHead(500).end('{}'); }
+    } else if (request.method !== 'GET') {
+      response.writeHead(405).end();
     } else if (request.url === '/api/player') {
-      response.end(JSON.stringify({ player: { info: player, activeItem: { columns: ['Private fixture metadata'] } } }));
+      response.end(JSON.stringify({ player: { info: player, ...state.playback } }));
+    } else if (request.url === '/api/playqueue') {
+      response.end(JSON.stringify({ playQueue: state.queue }));
     } else if (request.url === '/api/playlists') {
       response.end(JSON.stringify({ playlists: state.playlists }));
-    } else { response.writeHead(404); response.end(); }
+    } else {
+      const [path, query] = request.url.split('?');
+      const match = /^\/api\/playlists\/(p1|p2|out-\d+)\/items\/(\d+):(\d+)$/u.exec(path);
+      if (!match || query !== metadataColumns) { response.writeHead(404); response.end(); return; }
+      if (state.itemStatus !== 200) { response.writeHead(state.itemStatus); response.end('Private item failure'); return; }
+      const [, id, start, size] = match;
+      const offset = Number(start);
+      const items = state.items[id];
+      await state.beforeItems?.(id, offset);
+      response.end(JSON.stringify({ playlistItems: { offset, totalCount: items.length, items: items.slice(offset, offset + Number(size)) } }));
+    }
   });
   const address = await listen(upstream);
   const app = await createApp(options);
@@ -69,6 +131,59 @@ async function fixture(t, options = {}) {
   }
   return { request, connect, state, username, password, address, origin, app };
 }
+
+async function loadedFixture(t, options) {
+  const f = await fixture(t, options);
+  const { data } = await f.connect();
+  const token = data.sessionToken;
+  const post = (path, body = {}) => f.request(path, { method: 'POST', token, body });
+  assert.equal((await post('/api/source', { playlistId: 'p1' })).status, 200);
+  const response = await post('/api/catalog');
+  assert.equal(response.status, 200);
+  return { ...f, token, post, loaded: await response.json() };
+}
+
+const scenario = {
+  groups: [
+    { id: 'rock', name: 'Rock friends', count: 10, artists: [], genres: ['Rock'] },
+    { id: 'dance', name: 'Dance friends', count: 2, artists: [], genres: ['Dance'] },
+  ],
+  host: { artists: [], genres: [] },
+  settings: { policy: 'democracy', hostInfluence: 20, variety: 50 },
+};
+
+test('Quick Party samples only the session catalog; attendance preserves history and never commands the player', async (t) => {
+  const f = await loadedFixture(t);
+  const route = '/api/simulation/guests';
+  const other = (await f.connect()).data.sessionToken;
+  assert.equal((await f.request(route)).status, 401);
+  assert.equal((await f.request(route, { token: other })).status, 409);
+  assert.equal((await f.request(route, { token: f.token, includeClient: false })).status, 403);
+  const scenario = { groups: [{ id: 'manual', name: 'Observers', count: 2 }], host: { genres: ['Chill'] },
+    settings: { policy: 'democracy', hostInfluence: 5, variety: 0 } };
+  await f.post('/api/simulation', scenario);
+  const current = (await (await f.post('/api/simulation/next')).json()).simulation;
+  assert.equal(current.history.length, 1);
+  assert.equal((await f.post('/api/playback/prepare')).status, 200);
+  const upstream = f.state.requests.length;
+  const { guests } = await (await f.request(route, { token: f.token })).json();
+  assert.equal(guests.length, 3);
+  const guest = guests.find((g) => g.artists[0] === 'Pulse');
+  assert.deepEqual(guest.genres, ['Dance']);
+  const status = async () => (await (await f.request('/api/playback', { token: f.token })).json()).playback.status;
+  assert.equal(await status(), 'prepared', 'Generating outside guests does not revoke a prepared Start');
+  const apply = async (groups) => (await (await f.post('/api/simulation', { ...current.scenario, groups })).json()).simulation;
+  const present = [...current.scenario.groups, guest];
+  const joined = await apply(present);
+  assert.equal(joined.attendeeCount, 3);
+  assert.equal(joined.queue[0].track.artist, 'Pulse');
+  assert.deepEqual(joined.history, current.history);
+  assert.deepEqual(joined.scenario, { ...current.scenario, groups: present });
+  assert.equal(await status(), 'released', 'A changed crowd revokes the old Start without changing the output');
+  assert.deepEqual(await apply(current.scenario.groups), current);
+  assert.deepEqual(await apply(present), joined);
+  assert.equal(f.state.requests.length, upstream);
+});
 
 test('serves a host-only console with no-cache and restrictive security headers', async (t) => {
   const f = await fixture(t);
@@ -340,4 +455,353 @@ test('a slow source request cannot renew a session after its idle deadline', asy
   assert.equal(response.data.error.code, 'SESSION_EXPIRED');
   assert.equal(reads, 1);
   assert.equal(disposed, 1);
+});
+
+test('catalog loading is explicit, bounded, and projects only safe metadata', async (t) => {
+  const f = await loadedFixture(t);
+  assert.equal(f.loaded.selectedPlaylist.id, 'p1');
+  assert.deepEqual(f.loaded.catalog, {
+    sourceId: 'p1', sourceTitle: 'Fictional source', sourceEntries: 3, trackCount: 3,
+    duplicateCount: 0, missing: { artist: 0, title: 0, genre: 0, duration: 0 },
+    artists: ['Aurora', 'Pulse'], genres: ['Chill', 'Dance', 'Rock'],
+    choiceCounts: { artists: 2, genres: 3 }, choicesLimited: false, playbackEligibleCount: 3,
+  });
+  assert.equal(f.loaded.simulation.queue.length, 3);
+  assert.deepEqual(f.loaded.simulation.history, []);
+  assert.deepEqual(Object.keys(f.loaded.simulation.queue[0].track).sort(), ['artist', 'durationSeconds', 'genre', 'id', 'title']);
+  assert.equal(f.state.requests.filter((r) => r.path.includes('/items/')).length, 1);
+  assert.equal(f.state.requests.at(-2).path, `/api/playlists/p1/items/0:3?${metadataColumns}`);
+  assert.ok(f.state.requests.every((r) => r.method === 'GET'));
+  assert.deepEqual(f.state.playlists, playlists);
+  assert.deepEqual(f.state.items, playlistItems);
+  const serialized = JSON.stringify(f.loaded);
+  for (const secret of [f.username, f.password, 'Private fixture metadata']) assert.ok(!serialized.includes(secret));
+});
+
+test('scenario changes, advances and resets use only memory and preserve explicit history', async (t) => {
+  const f = await loadedFixture(t);
+  const upstreamCount = f.state.requests.length;
+  let response = await f.post('/api/simulation', scenario);
+  assert.equal(response.status, 200);
+  let { simulation } = await response.json();
+  assert.equal(simulation.attendeeCount, 12);
+  assert.equal(simulation.queue[0].track.id, 'track-2');
+  assert.equal(simulation.queue[0].matchedAttendees, 10);
+  assert.match(simulation.queue[0].reason, /Democracy/);
+  assert.deepEqual(simulation.history, []);
+  response = await f.post('/api/simulation/next');
+  simulation = (await response.json()).simulation;
+  assert.deepEqual(simulation.history.map((track) => track.id), ['track-2']);
+  const changed = { ...scenario, groups: [scenario.groups[1]], settings: { ...scenario.settings, policy: 'diplomacy' } };
+  simulation = (await (await f.post('/api/simulation', changed)).json()).simulation;
+  assert.equal(simulation.attendeeCount, 2);
+  assert.equal(simulation.queue[0].track.id, 'track-1');
+  assert.deepEqual(simulation.history.map((track) => track.id), ['track-2']);
+  simulation = (await (await f.post('/api/simulation/reset')).json()).simulation;
+  assert.deepEqual(simulation.history, []);
+  assert.deepEqual(simulation.scenario, changed);
+  assert.equal(f.state.requests.length, upstreamCount);
+});
+
+test('simulation validation is bounded, preserves applied state, and has a separate body limit', async (t) => {
+  const f = await loadedFixture(t);
+  await f.post('/api/simulation', scenario);
+  await f.post('/api/simulation/next');
+  for (const body of [
+    { ...scenario, groups: [{ ...scenario.groups[0], count: -1 }] },
+    { ...scenario, settings: { policy: 'unknown' } },
+    { ...scenario, host: null },
+  ]) {
+    const response = await f.post('/api/simulation', body);
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error.code, 'INVALID_SCENARIO');
+  }
+  const current = (await (await f.post('/api/simulation/reset')).json()).simulation;
+  assert.deepEqual(current.scenario, scenario);
+  const large = { ...scenario, host: { artists: Array.from({ length: 12 }, (_, i) => `${i}-${'x'.repeat(800)}`), genres: [] } };
+  assert.ok(Buffer.byteLength(JSON.stringify(large)) > 8192);
+  assert.equal((await f.post('/api/simulation', large)).status, 200);
+  const oversized = await f.post('/api/simulation', { padding: 'x'.repeat(65536) });
+  assert.equal(oversized.status, 413);
+  assert.equal((await oversized.json()).error.code, 'INVALID_REQUEST');
+});
+
+test('catalog and simulation require a source and an explicitly loaded snapshot', async (t) => {
+  const f = await fixture(t);
+  const { data } = await f.connect();
+  const post = (path) => f.request(path, { method: 'POST', token: data.sessionToken, body: {} });
+  assert.equal((await (await post('/api/catalog')).json()).error.code, 'SOURCE_REQUIRED');
+  const count = f.state.requests.length;
+  for (const path of ['/api/simulation', '/api/simulation/next', '/api/simulation/reset']) {
+    assert.equal((await (await post(path)).json()).error.code, 'CATALOG_REQUIRED');
+  }
+  assert.equal(f.state.requests.length, count);
+});
+
+test('an unchanged refresh retains the simulation; changed count, duration or removal invalidates it', async (t) => {
+  for (const change of ['count', 'duration', 'empty', 'removed']) {
+    await t.test(change, async (t) => {
+      const f = await loadedFixture(t);
+      await f.post('/api/simulation', scenario);
+      await f.post('/api/simulation/next');
+      let result = await (await f.request('/api/playlists', { token: f.token })).json();
+      assert.equal(result.catalogInvalidated, false);
+      result = await (await f.post('/api/source', { playlistId: 'p1' })).json();
+      assert.equal(result.catalogInvalidated, false);
+      if (change === 'count') f.state.playlists[0].itemCount += 1;
+      if (change === 'duration') f.state.playlists[0].totalTime += 1;
+      if (change === 'empty') f.state.playlists[0].itemCount = 0;
+      if (change === 'removed') f.state.playlists.shift();
+      result = await (await f.request('/api/playlists', { token: f.token })).json();
+      assert.equal(result.catalogInvalidated, true);
+      assert.equal(result.selectionCleared, ['empty', 'removed'].includes(change));
+      assert.equal((await (await f.post('/api/simulation/next')).json()).error.code, 'CATALOG_REQUIRED');
+    });
+  }
+});
+
+test('changing sources or explicitly reloading resets catalog, scenario and history', async (t) => {
+  const f = await loadedFixture(t);
+  await f.post('/api/simulation', scenario);
+  await f.post('/api/simulation/next');
+  const reloaded = await (await f.post('/api/catalog')).json();
+  assert.deepEqual(reloaded.simulation.scenario.groups, []);
+  assert.deepEqual(reloaded.simulation.history, []);
+  const changed = await (await f.post('/api/source', { playlistId: 'p2' })).json();
+  assert.equal(changed.catalogInvalidated, true);
+  assert.equal((await (await f.post('/api/simulation/next')).json()).error.code, 'CATALOG_REQUIRED');
+  const other = await (await f.post('/api/catalog')).json();
+  assert.equal(other.catalog.trackCount, 1);
+  assert.equal(other.simulation.queue[0].track.artist, 'Other artist');
+});
+
+test('failed catalog reloads never leave a usable stale simulation', async (t) => {
+  const f = await loadedFixture(t);
+  f.state.itemStatus = 500;
+  const response = await f.post('/api/catalog');
+  assert.equal(response.status, 502);
+  const error = await response.json();
+  assert.equal(error.error.code, 'BEEFWEB_ERROR');
+  assert.ok(!JSON.stringify(error).includes('Private item failure'));
+  assert.equal((await (await f.post('/api/simulation/next')).json()).error.code, 'CATALOG_REQUIRED');
+  f.state.itemStatus = 200;
+  f.state.items.p1.pop();
+  assert.equal((await (await f.post('/api/catalog')).json()).error.code, 'SOURCE_CHANGED');
+  assert.equal((await (await f.post('/api/simulation')).json()).error.code, 'CATALOG_REQUIRED');
+});
+
+test('catalog and scenario state stay isolated between tabs and expire with the session', async (t) => {
+  let time = 100;
+  const f = await loadedFixture(t, { now: () => time });
+  const other = await f.connect();
+  const count = f.state.requests.length;
+  const second = await f.request('/api/simulation', { method: 'POST', token: other.data.sessionToken, body: scenario });
+  assert.equal((await second.json()).error.code, 'CATALOG_REQUIRED');
+  time += 30 * 60 * 1000;
+  assert.equal((await (await f.post('/api/simulation/next')).json()).error.code, 'SESSION_EXPIRED');
+  assert.equal(f.state.requests.length, count);
+});
+
+test('authentication rejection during metadata reads clears the entire session', async (t) => {
+  const f = await loadedFixture(t);
+  f.state.itemStatus = 401;
+  assert.equal((await (await f.post('/api/catalog')).json()).error.code, 'BEEFWEB_AUTHENTICATION_FAILED');
+  const count = f.state.requests.length;
+  assert.equal((await (await f.post('/api/simulation/next')).json()).error.code, 'SESSION_EXPIRED');
+  assert.equal(f.state.requests.length, count);
+});
+
+test('new routes retain Origin, custom-header, session and method boundaries', async (t) => {
+  const f = await loadedFixture(t);
+  const count = f.state.requests.length;
+  for (const path of ['/api/catalog', '/api/simulation', '/api/simulation/next', '/api/simulation/reset']) {
+    for (const extra of [{ includeOrigin: false }, { includeClient: false }, { headers: { Origin: 'null' } }]) {
+      assert.equal((await f.request(path, { method: 'POST', token: f.token, body: {}, ...extra })).status, 403);
+    }
+    assert.equal((await f.request(path, { method: 'POST', body: {} })).status, 401);
+    assert.equal((await f.request(path, { token: f.token })).status, 404);
+  }
+  assert.equal(f.state.requests.length, count);
+});
+
+test('a pending catalog cannot resurrect a disconnected session or admit competing simulation requests', async (t) => {
+  let start;
+  let release;
+  let disposed = 0;
+  const started = new Promise((resolve) => { start = resolve; });
+  const pending = new Promise((resolve) => { release = resolve; });
+  const f = await fixture(t, { createClient: async () => ({
+    address: 'http://127.0.0.1',
+    getPlayer: async () => player,
+    getPlaylists: async () => playlists,
+    getPlaylistItems: async () => {
+      start();
+      await pending;
+      return { offset: 0, totalCount: 3, items: playlistItems.p1.map(({ columns }) => ({
+        artist: columns[0], title: columns[1], genre: columns[2], durationSeconds: Number(columns[3]),
+      })) };
+    },
+    dispose: () => { disposed += 1; },
+  }) });
+  const { data } = await f.connect();
+  const post = (path, body = {}) => f.request(path, { method: 'POST', token: data.sessionToken, body });
+  await post('/api/source', { playlistId: 'p1' });
+  const loading = post('/api/catalog');
+  await started;
+  assert.equal((await post('/api/simulation', scenario)).status, 409);
+  await post('/api/disconnect');
+  release();
+  assert.equal((await (await loading).json()).error.code, 'SESSION_EXPIRED');
+  assert.equal((await (await post('/api/simulation/next')).json()).error.code, 'SESSION_EXPIRED');
+  assert.equal(disposed, 1);
+});
+
+test('simulated history is bounded to the latest 50 selections with no upstream reads', async (t) => {
+  const f = await loadedFixture(t);
+  const count = f.state.requests.length;
+  let simulation;
+  for (let i = 0; i < 52; i += 1) {
+    simulation = (await (await f.post('/api/simulation/next')).json()).simulation;
+  }
+  assert.equal(simulation.history.length, 50);
+  assert.equal(new Set(simulation.queue.map((item) => item.track.id)).size, 3);
+  assert.equal(f.state.requests.length, count);
+});
+
+test('large catalogs progress by explicit pages and cancellation drops completed or partial results', async (t) => {
+  const f = await loadedFixture(t);
+  f.state.items.p1 = Array.from({ length: 205 }, (_, index) => ({ columns: ['Artist', `Song ${index}`, 'Rock', '180', `C:\\Fictional\\${index}.flac`] }));
+  f.state.playlists[0].itemCount = 205;
+  await f.request('/api/playlists', { token: f.token });
+  let data = await (await f.post('/api/catalog')).json();
+  assert.deepEqual(data.loading, { id: data.loading.id, loadedEntries: 100, totalEntries: 205, maxEntries: 100000 });
+  assert.equal(data.catalog, undefined);
+  const loadId = data.loading.id;
+  assert.equal((await (await f.post('/api/simulation')).json()).error.code, 'CATALOG_REQUIRED');
+  data = await (await f.post('/api/catalog/step', { loadId })).json();
+  assert.equal(data.loading.loadedEntries, 200);
+  await f.post('/api/catalog/cancel', { loadId });
+  assert.equal((await (await f.post('/api/catalog/step', { loadId })).json()).error.code, 'CATALOG_CANCELLED');
+  data = await (await f.post('/api/catalog')).json();
+  const newId = data.loading.id;
+  while (data.loading) data = await (await f.post('/api/catalog/step', { loadId: newId })).json();
+  assert.equal(data.catalog.trackCount, 205);
+  assert.equal(data.loadId, newId);
+  await f.post('/api/catalog/cancel', { loadId: newId });
+  assert.equal((await (await f.post('/api/simulation')).json()).error.code, 'CATALOG_REQUIRED');
+});
+
+test('explicit preparation/start affects only new output and requires confirmation', async (t) => {
+  const f = await loadedFixture(t);
+  await f.post('/api/simulation', scenario);
+  const simulation = structuredClone(f.loaded.simulation);
+  let response = await f.post('/api/playback/prepare');
+  assert.equal(response.status, 200);
+  const { playback } = await response.json();
+  assert.equal(playback.status, 'prepared');
+  assert.equal(playback.tracks[0].id, 'track-2');
+  assert.equal(f.state.playback.playbackState, 'stopped');
+  assert.deepEqual(f.state.playlists.slice(0, 3), playlists);
+  assert.deepEqual(f.state.items.p1, playlistItems.p1);
+  assert.equal(f.state.playlists.at(-1).isCurrent, false);
+  const serialized = JSON.stringify(playback);
+  for (const secret of ['pathHash', 'fingerprint', 'sourceIndex', 'C:\\Fictional', f.password, f.username]) assert.ok(!serialized.includes(secret));
+  response = await f.post('/api/playback/start');
+  assert.equal(response.status, 400);
+  response = await f.post('/api/playback/start', { confirm: true });
+  assert.equal(response.status, 200);
+  assert.equal((await response.json()).playback.status, 'started');
+  assert.equal(f.state.requests.filter((r) => r.method === 'POST' && r.path.startsWith('/api/player/play/')).length, 1);
+  assert.equal((await f.post('/api/playback/start', { confirm: true })).status, 409);
+  assert.equal((await (await f.request('/api/playback', { token: f.token })).json()).playback.status, 'started');
+  const count = f.state.requests.length;
+  assert.equal((await (await f.post('/api/playback/release')).json()).playback.status, 'released');
+  assert.equal(f.state.requests.length, count);
+  assert.equal(f.state.playback.playbackState, 'playing');
+  assert.deepEqual(simulation.history, []);
+});
+
+test('one session owns playback and applying a scenario revokes prepared Start without deleting output', async (t) => {
+  const f = await loadedFixture(t);
+  assert.equal((await f.post('/api/playback/prepare')).status, 200);
+  const other = await f.connect();
+  const secondPost = (path, body = {}) => f.request(path, { method: 'POST', token: other.data.sessionToken, body });
+  await secondPost('/api/source', { playlistId: 'p1' });
+  await secondPost('/api/catalog');
+  assert.equal((await (await secondPost('/api/playback/prepare')).json()).error.code, 'PLAYBACK_OWNED');
+  assert.equal((await f.post('/api/simulation', { groups: null })).status, 400);
+  assert.equal((await (await f.request('/api/playback', { token: f.token })).json()).playback.status, 'prepared');
+  await f.post('/api/simulation', scenario);
+  assert.equal((await f.post('/api/playback/start', { confirm: true })).status, 409);
+  assert.equal(f.state.items['out-1'].length, 3);
+  assert.equal((await secondPost('/api/playback/prepare')).status, 200);
+  await secondPost('/api/disconnect');
+  assert.equal((await f.post('/api/playback/prepare')).status, 200);
+});
+
+test('release holds the service lease until an in-flight write settles and prevents later writes', async (t) => {
+  const f = await loadedFixture(t);
+  let release;
+  let signal;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const started = new Promise((resolve) => { signal = resolve; });
+  f.state.beforeCopy = async () => { signal(); await gate; };
+  const preparing = f.post('/api/playback/prepare');
+  await started;
+  const released = await (await f.post('/api/playback/release')).json();
+  assert.equal(released.playback.status, 'released');
+  const other = await f.connect();
+  const post = (path, body = {}) => f.request(path, { method: 'POST', token: other.data.sessionToken, body });
+  await post('/api/source', { playlistId: 'p1' });
+  await post('/api/catalog');
+  assert.equal((await (await post('/api/playback/prepare')).json()).error.code, 'PLAYBACK_OWNED');
+  release();
+  assert.equal((await (await preparing).json()).error.code, 'PLAYBACK_CANCELLED');
+  assert.equal(f.state.requests.filter((r) => r.method === 'POST' && r.path.endsWith('/items/copy')).length, 1);
+  assert.equal(f.state.items['out-1'].length, 1);
+  f.state.beforeCopy = null;
+  assert.equal((await post('/api/playback/prepare')).status, 200);
+});
+
+test('cancel during a final catalog read cannot publish a completed snapshot', async (t) => {
+  const f = await loadedFixture(t);
+  f.state.items.p1 = Array.from({ length: 101 }, (_, i) => ({ columns: ['Artist', `Song ${i}`, 'Rock', '180', `C:\\Fictional\\${i}.flac`] }));
+  f.state.playlists[0].itemCount = 101;
+  await f.request('/api/playlists', { token: f.token });
+  const { loading } = await (await f.post('/api/catalog')).json();
+  let release;
+  let signal;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const started = new Promise((resolve) => { signal = resolve; });
+  f.state.beforeItems = async (_id, offset) => { if (offset === 100) { signal(); await gate; } };
+  const step = f.post('/api/catalog/step', { loadId: loading.id });
+  await started;
+  assert.equal((await f.post('/api/catalog/cancel', { loadId: loading.id })).status, 200);
+  release();
+  assert.equal((await (await step).json()).error.code, 'CATALOG_CANCELLED');
+  assert.equal((await (await f.post('/api/simulation')).json()).error.code, 'CATALOG_REQUIRED');
+});
+
+test('idle expiry revokes prepared playback without sending a Start command', async (t) => {
+  let time = 100;
+  const f = await loadedFixture(t, { now: () => time });
+  await f.post('/api/playback/prepare');
+  time += 30 * 60 * 1000;
+  const count = f.state.requests.length;
+  assert.equal((await (await f.post('/api/playback/start', { confirm: true })).json()).error.code, 'SESSION_EXPIRED');
+  assert.equal(f.state.requests.length, count);
+  assert.equal(f.state.items['out-1'].length, 3);
+});
+
+test('new playback and catalog routes keep the existing request-security boundaries', async (t) => {
+  const f = await loadedFixture(t);
+  const count = f.state.requests.length;
+  for (const path of ['/api/playback/prepare', '/api/playback/start', '/api/playback/release', '/api/catalog/step', '/api/catalog/cancel']) {
+    for (const extra of [{ includeOrigin: false }, { includeClient: false }, { headers: { Origin: 'null' } }]) {
+      assert.equal((await f.request(path, { method: 'POST', token: f.token, body: {}, ...extra })).status, 403);
+    }
+  }
+  assert.equal((await f.request('/api/playback', { token: f.token, includeClient: false })).status, 403);
+  assert.equal((await f.request('/api/playback')).status, 401);
+  assert.equal(f.state.requests.length, count);
 });
