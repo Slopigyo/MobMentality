@@ -3,9 +3,14 @@ import { randomBytes } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { pathToFileURL } from 'node:url';
 import { BeefwebError, createBeefwebClient } from './beefweb.js';
+import { CatalogError, createCatalogLoad } from './catalog.js';
+import { PlaybackError, createPlaybackController } from './playback.js';
+import { generateGuests } from './quick-party.js';
+import { SimulationError, buildSimulation } from './simulator.js';
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000;
 const BODY_LIMIT = 8192;
+const SCENARIO_BODY_LIMIT = 64 * 1024;
 const SECURITY_HEADERS = {
   'Cache-Control': 'no-store',
   'Content-Security-Policy': "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
@@ -33,7 +38,7 @@ function expiredSession() {
   return new AppError(401, 'SESSION_EXPIRED', 'This app session has ended. Connect again.');
 }
 
-function readJson(request) {
+function readJson(request, limit = BODY_LIMIT) {
   if (request.headers['content-type']?.split(';')[0].trim().toLowerCase() !== 'application/json') {
     request.resume();
     throw new AppError(415, 'INVALID_REQUEST', 'Send a JSON request.');
@@ -55,7 +60,7 @@ function readJson(request) {
     const onAborted = () => finish(new AppError(400, 'INVALID_REQUEST', 'The request was interrupted.'));
     const onData = (chunk) => {
       bytes += chunk.length;
-      if (bytes > BODY_LIMIT) {
+      if (bytes > limit) {
         finish(new AppError(413, 'INVALID_REQUEST', 'The request is too large.'));
       } else chunks.push(chunk);
     };
@@ -91,6 +96,57 @@ export async function createApp({
   }])));
   const sessions = new Map();
   let connecting = 0;
+  // One controller across the local service also prevents competing hostname aliases/tabs.
+  let playbackOwner = null;
+
+  function releasePlayback(session) {
+    session.playback?.release();
+    if (playbackOwner === session && !session.busy) playbackOwner = null;
+  }
+
+  function playbackSnapshot(session) {
+    return session.playback?.snapshot() ?? {
+      status: 'none', playlist: null, tracks: [], message: 'No output prepared. Simulation does not control playback.',
+    };
+  }
+
+  function clearSimulation(session) {
+    const invalidated = Boolean(session.catalog || session.simulation || session.catalogLoad);
+    session.catalogLoad?.loader.cancel();
+    session.catalogLoad = null;
+    session.catalogId = null;
+    session.catalog = null;
+    session.simulation = null;
+    releasePlayback(session);
+    return invalidated;
+  }
+
+  async function advanceCatalog(session, load) {
+    try {
+      const result = await load.loader.next();
+      if (session.catalogLoad !== load) throw new CatalogError('CATALOG_CANCELLED');
+      if (!result.done) return { loading: { id: load.id, ...result.progress, maxEntries: 100000 } };
+      const catalog = result.catalog;
+      const simulation = buildSimulation(catalog.tracks, {});
+      session.catalogLoad = null;
+      session.catalogId = load.id;
+      session.catalog = catalog;
+      session.simulation = simulation;
+      session.selectedPlaylist = catalog.source;
+      return { catalog: catalog.summary, simulation, selectedPlaylist: catalog.source, loading: null, loadId: load.id };
+    } catch (error) {
+      load.loader.cancel();
+      if (session.catalogLoad === load) session.catalogLoad = null;
+      throw error;
+    }
+  }
+
+  function requireCatalog(session) {
+    if (!session.catalog) {
+      throw new AppError(409, 'CATALOG_REQUIRED', 'Load tracks from the selected source before simulating.');
+    }
+    return session.catalog;
+  }
 
   function forget(token) {
     const session = sessions.get(token);
@@ -99,11 +155,13 @@ export async function createApp({
     session.client.dispose();
     session.playlists = [];
     session.selectedPlaylist = null;
+    clearSimulation(session);
   }
 
   function sweep() {
     for (const [token, session] of sessions) {
       if (session.expiresAt <= now()) forget(token);
+      else if (session.catalogLoad?.expiresAt <= now()) clearSimulation(session);
     }
   }
 
@@ -127,6 +185,7 @@ export async function createApp({
       const result = await action(session);
       // A disconnect or idle expiry during an upstream read must not revive the session.
       if (sessions.get(token) !== session || session.expiresAt <= now()) {
+        clearSimulation(session);
         forget(token);
         throw expiredSession();
       }
@@ -137,6 +196,7 @@ export async function createApp({
       throw error;
     } finally {
       session.busy = false;
+      if (playbackOwner === session && session.playback?.snapshot().status === 'released') playbackOwner = null;
     }
   }
 
@@ -144,9 +204,13 @@ export async function createApp({
     const playlists = await session.client.getPlaylists();
     const previousId = session.selectedPlaylist?.id;
     const selectedPlaylist = playlists.find((playlist) => playlist.id === previousId && playlist.itemCount > 0) ?? null;
+    const loaded = session.catalog?.source;
+    const catalogInvalidated = loaded && (!selectedPlaylist || loaded.id !== selectedPlaylist.id
+      || loaded.itemCount !== selectedPlaylist.itemCount || loaded.totalTime !== selectedPlaylist.totalTime)
+      ? clearSimulation(session) : false;
     session.playlists = playlists;
     session.selectedPlaylist = selectedPlaylist;
-    return { playlists, selectedPlaylist, selectionCleared: previousId !== undefined && selectedPlaylist === null };
+    return { playlists, selectedPlaylist, selectionCleared: previousId !== undefined && selectedPlaylist === null, catalogInvalidated };
   }
 
   async function connect(request, response) {
@@ -178,7 +242,8 @@ export async function createApp({
       if (abandoned) return;
       const sessionToken = randomBytes(32).toString('hex');
       sessions.set(sessionToken, {
-        client, playlists, selectedPlaylist: null, busy: false, expiresAt: now() + sessionTtlMs,
+        client, playlists, selectedPlaylist: null, catalog: null, simulation: null,
+        catalogLoad: null, catalogId: null, playback: null, busy: false, expiresAt: now() + sessionTtlMs,
       });
       connected = true;
       sendJson(response, 200, {
@@ -229,23 +294,123 @@ export async function createApp({
           throw new AppError(400, 'INVALID_REQUEST', 'Choose a valid playlist.');
         }
         const result = await withSession(request, async (session) => {
-          await updatePlaylists(session);
+          const refreshed = await updatePlaylists(session);
           const selectedPlaylist = session.playlists.find((playlist) => playlist.id === playlistId);
           if (!selectedPlaylist) throw new AppError(409, 'PLAYLIST_MISSING', 'That playlist is no longer available. Refresh the list.');
           if (selectedPlaylist.itemCount === 0) throw new AppError(409, 'EMPTY_PLAYLIST', 'Choose a playlist containing at least one entry.');
+          const changed = session.selectedPlaylist?.id !== selectedPlaylist.id;
+          const catalogInvalidated = (changed ? clearSimulation(session) : false) || refreshed.catalogInvalidated;
           session.selectedPlaylist = selectedPlaylist;
-          return { selectedPlaylist };
+          return { selectedPlaylist, catalogInvalidated };
         });
         sendJson(response, 200, result);
+      } else if (route === '/api/catalog' && request.method === 'POST') {
+        await readJson(request);
+        sendJson(response, 200, await withSession(request, async (session) => {
+          // A failed reload must not leave an old catalog looking current.
+          clearSimulation(session);
+          const load = {
+            id: randomBytes(16).toString('hex'), expiresAt: now() + 300000,
+            loader: createCatalogLoad(session.client, session.selectedPlaylist),
+          };
+          session.catalogLoad = load;
+          return advanceCatalog(session, load);
+        }));
+      } else if (route === '/api/catalog/step' && request.method === 'POST') {
+        const { loadId } = await readJson(request);
+        sendJson(response, 200, await withSession(request, (session) => {
+          const load = session.catalogLoad;
+          if (!load || load.id !== loadId) throw new CatalogError('CATALOG_CANCELLED');
+          return advanceCatalog(session, load);
+        }));
+      } else if (route === '/api/catalog/cancel' && request.method === 'POST') {
+        const { loadId } = await readJson(request);
+        if (typeof loadId !== 'string' || !/^[a-f0-9]{32}$/u.test(loadId)) {
+          throw new AppError(400, 'INVALID_REQUEST', 'Supply a valid catalog load identifier.');
+        }
+        const { session } = sessionFor(request);
+        // Cancellation is permitted while the last bounded upstream read is in flight.
+        if (session.catalogLoad?.id === loadId || session.catalogId === loadId) clearSimulation(session);
+        else if (session.catalogLoad) throw new CatalogError('CATALOG_CANCELLED');
+        sendJson(response, 200, { cancelled: true });
+      } else if (route === '/api/simulation/guests' && request.method === 'GET') {
+        sendJson(response, 200, await withSession(request, (session) => ({
+          guests: generateGuests(requireCatalog(session).tracks),
+        })));
+      } else if (route === '/api/simulation' && request.method === 'POST') {
+        const scenario = await readJson(request, SCENARIO_BODY_LIMIT);
+        sendJson(response, 200, await withSession(request, (session) => {
+          const catalog = requireCatalog(session);
+          const history = session.simulation.history.map((track) => track.id);
+          const simulation = buildSimulation(catalog.tracks, scenario, history);
+          releasePlayback(session);
+          session.simulation = simulation;
+          return { simulation };
+        }));
+      } else if ((route === '/api/simulation/next' || route === '/api/simulation/reset') && request.method === 'POST') {
+        await readJson(request);
+        sendJson(response, 200, await withSession(request, (session) => {
+          const catalog = requireCatalog(session);
+          const current = session.simulation;
+          let history = [];
+          if (route === '/api/simulation/next') {
+            const first = current.queue[0];
+            if (!first) throw new AppError(409, 'NO_CANDIDATES', 'There are no tracks to simulate. Load another source.');
+            history = [...current.history.map((track) => track.id), first.track.id].slice(-50);
+          }
+          const simulation = buildSimulation(catalog.tracks, current.scenario, history);
+          releasePlayback(session);
+          session.simulation = simulation;
+          return { simulation };
+        }));
+      } else if (route === '/api/playback' && request.method === 'GET') {
+        const { session } = sessionFor(request);
+        sendJson(response, 200, { playback: playbackSnapshot(session) });
+      } else if (route === '/api/playback/release' && request.method === 'POST') {
+        await readJson(request);
+        const { session } = sessionFor(request);
+        releasePlayback(session);
+        const playback = session.playback ? playbackSnapshot(session) : {
+          status: 'released', playlist: null, tracks: [], message: 'Control released. No player command was sent.',
+        };
+        sendJson(response, 200, { playback });
+      } else if (route === '/api/playback/prepare' && request.method === 'POST') {
+        await readJson(request);
+        sendJson(response, 200, await withSession(request, async (session) => {
+          const catalog = requireCatalog(session);
+          if (playbackOwner && playbackOwner !== session) {
+            throw new AppError(409, 'PLAYBACK_OWNED', 'Another tab holds playback control. Release it there or wait for its session to end.');
+          }
+          if (session.playback && !['none', 'released'].includes(session.playback.snapshot().status)) {
+            throw new PlaybackError('PLAYBACK_RELEASE_REQUIRED');
+          }
+          const eligible = catalog.tracks.filter((track) => catalog.references.get(track.id)?.playable);
+          if (eligible.length === 0) throw new PlaybackError('PLAYBACK_NO_TRACKS');
+          const plan = buildSimulation(eligible, session.simulation.scenario, session.simulation.history.map((track) => track.id));
+          const token = request.headers['x-mobmentality-session'];
+          playbackOwner = session;
+          session.playback = createPlaybackController(session.client, {
+            isActive: () => sessions.get(token) === session && playbackOwner === session && session.expiresAt > now(),
+          });
+          return { playback: await session.playback.prepare(catalog, plan.queue) };
+        }));
+      } else if (route === '/api/playback/start' && request.method === 'POST') {
+        const { confirm } = await readJson(request);
+        if (confirm !== true) throw new AppError(400, 'PLAYBACK_CONFIRMATION_REQUIRED', 'Review the prepared list and explicitly confirm real playback.');
+        sendJson(response, 200, await withSession(request, async (session) => {
+          if (playbackOwner !== session || !session.playback) throw new PlaybackError('PLAYBACK_NOT_PREPARED');
+          return { playback: await session.playback.start() };
+        }));
       } else if (route === '/api/disconnect' && request.method === 'POST') {
         await readJson(request);
         forget(request.headers['x-mobmentality-session']);
         sendJson(response, 200, { disconnected: true });
       } else {
-        throw new AppError(404, 'NOT_FOUND', 'This read-only endpoint does not exist.');
+        throw new AppError(404, 'NOT_FOUND', 'This endpoint does not exist.');
       }
     } catch (error) {
       const safe = error instanceof AppError || error instanceof BeefwebError
+        || error instanceof CatalogError || error instanceof SimulationError || error instanceof PlaybackError
         ? error : new AppError(500, 'INTERNAL_ERROR', 'The local service could not complete the request.');
       sendJson(response, safe.status, { error: { code: safe.code, message: safe.message } });
     }
@@ -279,7 +444,7 @@ async function main() {
     server.listen(port, '127.0.0.1', resolve);
   });
   console.log(`MobMentality host console: http://127.0.0.1:${port}`);
-  console.log('Read-only. Credentials stay in memory. Press Ctrl+C to stop.');
+  console.log('Preview by default; playback requires explicit Prepare and Start. Credentials stay in memory. Press Ctrl+C to stop.');
   const stop = () => { server.close(); server.closeAllConnections(); };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);

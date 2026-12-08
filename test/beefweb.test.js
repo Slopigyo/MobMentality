@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import dns from 'node:dns';
 import { EventEmitter, once } from 'node:events';
 import http from 'node:http';
@@ -18,6 +18,21 @@ const PLAYLIST = {
   totalTime: 123.5,
   isCurrent: true,
 };
+const OUTPUT_TITLE = 'MobMentality - 0123456789abcdef';
+
+function playbackPlayer(overrides = {}) {
+  return {
+    info: PLAYER,
+    playbackState: 'stopped',
+    activeItem: { playlistId: '', playlistIndex: -1, index: -1 },
+    options: [
+      { id: 'playbackOrder', type: 'enum', value: 0, enumNames: ['Default', 'Repeat (playlist)', 'Shuffle (tracks)'] },
+      { id: 'stopAfterCurrentTrack', type: 'bool', value: false },
+    ],
+    permissions: { changePlaylists: true },
+    ...overrides,
+  };
+}
 
 function fictionalCredentials() {
   return {
@@ -77,7 +92,7 @@ function stubRequest(onEnd = () => {}) {
   return request;
 }
 
-test('only fixed GET routes receive Basic auth; results expose only picker metadata', { timeout: 5000 }, async (t) => {
+test('identity and playlist GETs retain Basic auth and metadata-only projections', { timeout: 5000 }, async (t) => {
   const credentials = fictionalCredentials();
   const authorization = `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`).toString('base64')}`;
   const hidden = `fictional-hidden-${randomBytes(12).toString('hex')}`;
@@ -96,7 +111,10 @@ test('only fixed GET routes receive Basic auth; results expose only picker metad
   });
   const client = await clientFor(t, `${address}/api/`, credentials);
   assert.equal(client.address, address);
-  assert.deepEqual(Object.keys(client).sort(), ['address', 'dispose', 'getPlayer', 'getPlaylists']);
+  assert.deepEqual(Object.keys(client).sort(), [
+    'address', 'copyPlaylistItem', 'createOutputPlaylist', 'dispose', 'getPlayQueue',
+    'getPlaybackState', 'getPlayer', 'getPlaylistItems', 'getPlaylists', 'startPlaylist',
+  ].sort());
   assert.deepEqual(await client.getPlayer('/api/player/stop'), PLAYER);
   assert.deepEqual(await client.getPlaylists('/api/playlists/remove/1'), [{
     id: PLAYLIST.id, title: PLAYLIST.title, itemCount: 3, totalTime: 123.5,
@@ -176,7 +194,12 @@ test('resolves LAN names once, pins requests, preserves Host and prefers IPv4 fo
   const hosts = [];
   const { server } = await fakeServer(t, (request, response) => {
     hosts.push(request.headers.host);
-    json(response, request.url === '/api/player' ? { player: { info: PLAYER } } : { playlists: [] });
+    if (request.method === 'POST') {
+      response.writeHead(204);
+      response.end();
+    } else {
+      json(response, request.url === '/api/player' ? { player: { info: PLAYER } } : { playlists: [] });
+    }
   });
   let lookups = 0;
   const resolvedNames = new Set();
@@ -195,10 +218,11 @@ test('resolves LAN names once, pins requests, preserves Host and prefers IPv4 fo
     const client = await clientFor(t, `http://${hostname}:${server.address().port}/api`);
     assert.deepEqual(await client.getPlayer(), PLAYER);
     assert.deepEqual(await client.getPlaylists(), []);
+    assert.equal(await client.startPlaylist(PLAYLIST.id), undefined);
     assert.equal(client.address, `http://${hostname.toLowerCase()}:${server.address().port}`);
   }
   assert.equal(lookups, 4);
-  assert.equal(hosts.length, 8);
+  assert.equal(hosts.length, 12);
   assert.ok(hosts.every((host) => !host.startsWith('127.0.0.1')), 'Host must remain the original hostname');
 });
 
@@ -371,8 +395,16 @@ test('never follows redirects or sends credentials to the redirect destination',
     response.end();
   });
   const client = await clientFor(t, source.address);
-  await assert.rejects(client.getPlayer(), expectError('BEEFWEB_REDIRECT', 502, [destination.address]));
-  assert.equal(sourceRequests, 1);
+  const operations = [
+    () => client.getPlayer(), () => client.getPlaybackState(), () => client.getPlayQueue(),
+    () => client.createOutputPlaylist(OUTPUT_TITLE),
+    () => client.copyPlaylistItem(PLAYLIST.id, 'fictional-output', 0),
+    () => client.startPlaylist('fictional-output'),
+  ];
+  for (const operation of operations) {
+    await assert.rejects(operation(), expectError('BEEFWEB_REDIRECT', 502, [destination.address]));
+  }
+  assert.equal(sourceRequests, operations.length);
   assert.equal(destinationRequests, 0);
 });
 
@@ -474,10 +506,18 @@ test('HTTPS keeps certificate verification, original identity, DNS pinning and p
     }));
   });
   const client = await clientFor(t, 'https://fictional-beefweb.lan/api');
-  await assert.rejects(client.getPlayer(), expectError('BEEFWEB_UNREACHABLE', 502, [
-    'fictional-beefweb.lan', 'fictional-private-certificate-detail',
-  ]));
-  assert.equal(requests, 1);
+  const operations = [
+    () => client.getPlayer(), () => client.getPlaybackState(), () => client.getPlayQueue(),
+    () => client.createOutputPlaylist(OUTPUT_TITLE),
+    () => client.copyPlaylistItem(PLAYLIST.id, 'fictional-output', 0),
+    () => client.startPlaylist('fictional-output'),
+  ];
+  for (const operation of operations) {
+    await assert.rejects(operation(), expectError('BEEFWEB_UNREACHABLE', 502, [
+      'fictional-beefweb.lan', 'fictional-private-certificate-detail',
+    ]));
+  }
+  assert.equal(requests, operations.length);
 });
 
 test('HTTP uses an isolated non-proxy agent and sanitizes unexpected transport failures', async (t) => {
@@ -644,4 +684,692 @@ test('BeefwebError never accepts arbitrary messages, codes or upstream status va
     const error = new BeefwebError(code);
     expectError('BEEFWEB_ERROR', 502, ['fictional-private-error'])(error);
   }
+});
+
+test('playlist items use only the encoded GET route and fixed comma-serialized metadata columns', { timeout: 5000 }, async (t) => {
+  const credentials = fictionalCredentials();
+  const authorization = `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`).toString('base64')}`;
+  const hidden = `C:\\Fictional music\\track-${randomBytes(12).toString('hex')}.flac`;
+  const seen = [];
+  let authenticated = true;
+  let requestBytes = 0;
+  const { address } = await fakeServer(t, (request, response) => {
+    seen.push({ method: request.method, path: request.url, accept: request.headers.accept });
+    authenticated &&= request.headers.authorization === authorization;
+    request.on('data', (chunk) => { requestBytes += chunk.length; });
+    json(response, {
+      playlistItems: {
+        offset: 0,
+        totalCount: 3,
+        items: [
+          { columns: ['  First; Second, Third  ', '  Some Title  ', '  Rock, Pop; Soul / Funk  ', ' 123.75 ', hidden], path: hidden },
+          { columns: ['', ' ? ', '?', '0', ''], filename: hidden },
+          { columns: [' ? ', '  ', '', ' ? ', '?'] },
+        ],
+        path: hidden,
+      },
+      extra: hidden,
+    });
+  });
+  const client = await clientFor(t, `${address}/api`, credentials);
+  const result = await client.getPlaylistItems('a/b?c#d%\\ é🎵', 0, 3, ['%path%', '%filename%']);
+  assert.deepEqual(seen, [{
+    method: 'GET',
+    path: '/api/playlists/a%2Fb%3Fc%23d%25%5C%20%C3%A9%F0%9F%8E%B5/items/0:3?columns=%24meta%28artist%29%2C%24meta%28title%29%2C%24meta%28genre%29%2C%25length_seconds%25%2C%25path%25',
+    accept: 'application/json',
+  }]);
+  assert.ok(authenticated, 'Metadata reads must retain Basic authentication');
+  assert.equal(requestBytes, 0);
+  assert.deepEqual(result, {
+    offset: 0,
+    totalCount: 3,
+    items: [
+      {
+        artist: 'First; Second, Third', title: 'Some Title', genre: 'Rock, Pop; Soul / Funk',
+        durationSeconds: 123.75, pathHash: createHash('sha256').update(hidden, 'utf8').digest('hex'),
+      },
+      { artist: '', title: '', genre: '', durationSeconds: null, pathHash: null },
+      { artist: '', title: '', genre: '', durationSeconds: null, pathHash: null },
+    ],
+  });
+  for (const value of [hidden, credentials.username, credentials.password, authorization]) {
+    assert.ok(!`${inspect(result)}\n${JSON.stringify(result)}\n${inspect(client)}`.includes(value),
+      'Only metadata and an opaque hash may escape, never raw paths or credentials');
+  }
+});
+
+test('playlist item IDs and ranges fail safely before making a request', async (t) => {
+  let requests = 0;
+  t.mock.method(http, 'request', () => { requests += 1; throw new Error('fictional-unexpected-request'); });
+  const client = await clientFor(t, 'http://127.0.0.1:1');
+  const invalidIds = [
+    undefined, null, {}, [], 1, '', '  ', '.', '..', 'i'.repeat(257),
+    'fictional\0id', 'fictional\nid', 'fictional\u007fid', 'fictional\u0085id', '\ud800', 'x\udc00',
+  ];
+  for (const id of invalidIds) {
+    await assert.rejects(client.getPlaylistItems(id, 0, 1), expectError('INVALID_PLAYLIST_REQUEST', 400));
+  }
+  const invalidRanges = [
+    ...[undefined, null, '0', false, -1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1].map((offset) => [offset, 1]),
+    ...[undefined, null, '1', true, -1, 0, 1.5, 101, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1].map((count) => [0, count]),
+    [100000, 1], [99999, 2], [99901, 100], [Number.MAX_SAFE_INTEGER, 1],
+  ];
+  for (const [offset, count] of invalidRanges) {
+    await assert.rejects(client.getPlaylistItems('fictional-private-id', offset, count),
+      expectError('INVALID_PLAYLIST_REQUEST', 400, ['fictional-private-id']));
+  }
+  assert.equal(requests, 0);
+});
+
+test('playlist item request boundaries allow full pages and the final entry without path normalization', { timeout: 5000 }, async (t) => {
+  const seen = [];
+  let offset = 0;
+  const { address } = await fakeServer(t, (request, response) => {
+    seen.push(new URL(request.url, address));
+    json(response, { playlistItems: { offset, totalCount: 100000, items: [] } });
+  });
+  const client = await clientFor(t, address);
+  for (const [id, start, count] of [
+    ['i'.repeat(256), 0, 1], [PLAYLIST.id, 5000, 100], ['../fixture', 99900, 100], ['%2e%2e', 99999, 1],
+  ]) {
+    offset = start;
+    assert.deepEqual(await client.getPlaylistItems(id, start, count), { offset: start, totalCount: 100000, items: [] });
+  }
+  assert.deepEqual(seen.map((url) => url.pathname), [
+    `/api/playlists/${'i'.repeat(256)}/items/0:1`,
+    `/api/playlists/${PLAYLIST.id}/items/5000:100`,
+    '/api/playlists/..%2Ffixture/items/99900:100',
+    '/api/playlists/%252e%252e/items/99999:1',
+  ]);
+  for (const url of seen) {
+    assert.deepEqual([...url.searchParams], [['columns', '$meta(artist),$meta(title),$meta(genre),%length_seconds%,%path%']]);
+  }
+});
+
+test('playlist item responses require exact bounded columns, integer ranges and decimal durations', { timeout: 10000 }, async (t) => {
+  const hidden = `fictional-private-metadata-${randomBytes(12).toString('hex')}`;
+  const item = { columns: ['Fictional artist', 'Fictional title', 'Fictional genre', '120', 'C:\\Fictional\\track.flac'] };
+  const page = { offset: 0, totalCount: 1, items: [item], path: hidden };
+  let payload;
+  const { address } = await fakeServer(t, (_request, response) => json(response, payload));
+  const client = await clientFor(t, address);
+  const invalid = [
+    null, [], {}, { playlistItems: null }, { playlistItems: [] },
+    ...[undefined, null, '0', -1, 0.5, Number.MAX_SAFE_INTEGER + 1].flatMap((value) => [
+      { playlistItems: { ...page, offset: value } }, { playlistItems: { ...page, totalCount: value } },
+    ]),
+    ...[undefined, null, {}, [null], [[]], [{}], [{ columns: null }], [{ columns: {} }],
+      [{ columns: [] }], [{ columns: ['a', 'b', 'c'] }], [{ columns: ['a', 'b', 'c', '1'] }],
+      [{ columns: ['a', 'b', 'c', '1', hidden, 'extra'] }],
+      Array.from({ length: 101 }, () => item),
+    ].map((items) => ({ playlistItems: { ...page, items } })),
+    ...[null, 1, {}, [], 'x'.repeat(1025), 'fictional\0value', '\nfictional', 'fictional\u007f', 'fictional\u009f']
+      .flatMap((value) => [0, 1, 2, 3].map((index) => ({
+        playlistItems: { ...page, items: [{ columns: item.columns.map((column, position) => position === index ? value : column) }] },
+      }))),
+    ...['-1', '-0.1', 'NaN', 'Infinity', '1e309', '0x10', '0b10', '0o10', '1:20', '120s', '1 2', '.', '+', '1e', hidden]
+      .map((duration) => ({ playlistItems: { ...page, items: [{ columns: ['a', 'b', 'c', duration, hidden] }] } })),
+  ];
+  for (payload of invalid) {
+    await assert.rejects(client.getPlaylistItems(PLAYLIST.id, 0, 100),
+      expectError('BEEFWEB_INVALID_RESPONSE', 502, [hidden]));
+  }
+});
+
+test('playlist item metadata and numeric boundaries normalize missing values without fallback filenames', { timeout: 5000 }, async (t) => {
+  const durations = ['', ' ? ', '0', '-0', '+0', '0.000', '123', '+1', '.5', '1.25e2', '1.', '1e-3', ' '.repeat(1023) + '0'];
+  const { address } = await fakeServer(t, (_request, response) => json(response, {
+    playlistItems: {
+      offset: Number.MAX_SAFE_INTEGER,
+      totalCount: Number.MAX_SAFE_INTEGER,
+      items: durations.map((duration) => ({ columns: ['a'.repeat(1024), '', '?', duration, ''], filename: 'fictional-filename' })),
+    },
+  }));
+  const client = await clientFor(t, address);
+  const result = await client.getPlaylistItems(PLAYLIST.id, 0, 100);
+  assert.equal(result.offset, Number.MAX_SAFE_INTEGER);
+  assert.equal(result.totalCount, Number.MAX_SAFE_INTEGER);
+  assert.deepEqual(result.items.map((item) => item.durationSeconds), [null, null, null, null, null, null, 123, 1, 0.5, 125, 1, 0.001, null]);
+  for (const item of result.items) {
+    assert.deepEqual(item, { artist: 'a'.repeat(1024), title: '', genre: '', durationSeconds: item.durationSeconds, pathHash: null });
+  }
+});
+
+test('playlist item errors retain safe transport statuses and disposed clients make no request', { timeout: 5000 }, async (t) => {
+  let status;
+  let requests = 0;
+  const hidden = 'fictional-private-item-response';
+  const { address } = await fakeServer(t, (_request, response) => {
+    requests += 1;
+    response.writeHead(status, { Location: `${address}/fictional-private-destination` });
+    response.end(hidden);
+  });
+  const client = await clientFor(t, address);
+  const cases = [
+    [401, 'BEEFWEB_AUTHENTICATION_FAILED', 401], [403, 'BEEFWEB_FORBIDDEN', 403],
+    [302, 'BEEFWEB_REDIRECT', 502], [500, 'BEEFWEB_ERROR', 502],
+  ];
+  for (const [upstreamStatus, code, localStatus] of cases) {
+    status = upstreamStatus;
+    await assert.rejects(client.getPlaylistItems(PLAYLIST.id, 0, 1), expectError(code, localStatus, [hidden, address]));
+  }
+  client.dispose();
+  await assert.rejects(client.getPlaylistItems(PLAYLIST.id, 0, 1), expectError('CONNECTION_CLOSED', 409));
+  assert.equal(requests, cases.length);
+});
+
+test('hashes exact well-formed paths without trimming, case folding, normalization or filename fallback', { timeout: 5000 }, async (t) => {
+  const paths = [
+    '', '?', ' ? ', '   ',
+    'C:\\Fictional\\Song.flac', 'c:\\fictional\\song.flac', 'C:/Fictional/Song.flac',
+    'C:\\Fictional\\Set\\..\\Song.flac', ' C:\\Fictional\\Song.flac ',
+    '/fictional/caf\u00e9.flac', '/fictional/cafe\u0301.flac', '/fictional/🎵.flac',
+    'fictional://track?part=1#fragment', 'p'.repeat(32768), 'C:\\Fictional\\Song.flac',
+  ];
+  const { address } = await fakeServer(t, (_request, response) => json(response, {
+    playlistItems: {
+      offset: 99900, totalCount: 100000,
+      items: paths.map((path) => ({ columns: ['artist', 'title', 'genre', '1', path], filename: 'fictional-fallback' })),
+    },
+  }));
+  const client = await clientFor(t, address);
+  const result = await client.getPlaylistItems(PLAYLIST.id, 99900, 100);
+  assert.deepEqual(result.items, paths.map((path) => ({
+    artist: 'artist', title: 'title', genre: 'genre', durationSeconds: 1,
+    pathHash: path === '' || path === '?' ? null : createHash('sha256').update(path, 'utf8').digest('hex'),
+  })));
+  assert.equal(new Set(result.items.slice(2, -1).map((item) => item.pathHash)).size, paths.length - 3);
+  assert.equal(result.items[4].pathHash, result.items.at(-1).pathHash);
+  for (const item of result.items.slice(2)) assert.match(item.pathHash, /^[a-f0-9]{64}$/u);
+  for (const rendered of [inspect(result), JSON.stringify(result), inspect(client), JSON.stringify(client)]) {
+    assert.ok(!/Fictional|fictional|Song|cafe|🎵/u.test(rendered), 'No path or fallback filename may escape');
+    assert.ok(!rendered.includes('p'.repeat(1024)), 'Long paths must not be retained in results');
+  }
+});
+
+test('invalid or missing path columns fail safely without exposing the raw path', { timeout: 5000 }, async (t) => {
+  let path;
+  const hidden = `fictional-private-path-${randomBytes(12).toString('hex')}`;
+  const { address } = await fakeServer(t, (_request, response) => json(response, {
+    playlistItems: { offset: 0, totalCount: 1, items: [{ columns: ['a', 'b', 'c', '1', path] }] },
+  }));
+  const client = await clientFor(t, address);
+  for (path of [
+    undefined, null, 1, true, {}, [], 'p'.repeat(32769),
+    `${hidden}\0`, `${hidden}\n`, `${hidden}\t`, `${hidden}\u007f`, `${hidden}\u0085`, `${hidden}\u009f`,
+    `${hidden}\ud800`, `${hidden}\udc00`,
+  ]) {
+    await assert.rejects(client.getPlaylistItems(PLAYLIST.id, 0, 1),
+      expectError('BEEFWEB_INVALID_RESPONSE', 502, [hidden, 'p'.repeat(1024)]));
+  }
+});
+
+test('playback and queue reads are authenticated bodyless fixed GETs with minimal projections', { timeout: 5000 }, async (t) => {
+  const credentials = fictionalCredentials();
+  const authorization = `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`).toString('base64')}`;
+  const hidden = 'fictional-private-state-path';
+  let player = playbackPlayer();
+  let playQueue = [];
+  const seen = [];
+  let authenticated = true;
+  let requestBytes = 0;
+  const { address } = await fakeServer(t, (request, response) => {
+    seen.push({ method: request.method, path: request.url, contentType: request.headers['content-type'] });
+    authenticated &&= request.headers.authorization === authorization;
+    request.on('data', (chunk) => { requestBytes += chunk.length; });
+    if (request.url === '/api/player') json(response, { player, extra: hidden });
+    else json(response, { playQueue, extra: hidden });
+  });
+  const client = await clientFor(t, address, credentials);
+  assert.deepEqual(await client.getPlaybackState('/api/player/stop'), {
+    playbackState: 'stopped', activeItem: null, playbackOrder: 'Default',
+    stopAfterCurrent: false, canChangePlaylists: true,
+  });
+  assert.deepEqual(await client.getPlayQueue('/api/playqueue/clear'), []);
+  const playlistId = 'fictional/a?b#c%\\ é🎵';
+  for (const playbackState of ['playing', 'paused']) {
+    player = playbackPlayer({
+      playbackState,
+      activeItem: { playlistId, index: 99999, playlistIndex: 1, columns: [hidden], path: hidden },
+      permissions: { changePlaylists: false, other: hidden },
+    });
+    player.options[0].value = 2;
+    player.options[1].value = true;
+    player.options.unshift({ id: 'futureOption', type: 'futureType', value: { path: hidden } });
+    player.options.reverse();
+    assert.deepEqual(await client.getPlaybackState(), {
+      playbackState, activeItem: { playlistId, index: 99999 }, playbackOrder: 'Shuffle (tracks)',
+      stopAfterCurrent: true, canChangePlaylists: false,
+    });
+  }
+  playQueue = [
+    { playlistId, playlistIndex: 1, itemIndex: 0, columns: [hidden], path: hidden },
+    { playlistId: PLAYLIST.id, playlistIndex: Number.MAX_SAFE_INTEGER, itemIndex: 99999, columns: { private: hidden } },
+  ];
+  const queue = await client.getPlayQueue();
+  assert.deepEqual(queue, [{ playlistId, itemIndex: 0 }, { playlistId: PLAYLIST.id, itemIndex: 99999 }]);
+  assert.ok(!inspect(queue).includes(hidden));
+  assert.deepEqual(seen, [
+    '/api/player', '/api/playqueue', '/api/player', '/api/player', '/api/playqueue',
+  ].map((path) => ({ method: 'GET', path, contentType: undefined })));
+  assert.ok(authenticated);
+  assert.equal(requestBytes, 0);
+});
+
+test('playback state validates identity, state, permissions and exactly one valid named option of each kind', { timeout: 10000 }, async (t) => {
+  let payload;
+  const { address } = await fakeServer(t, (_request, response) => json(response, payload));
+  const client = await clientFor(t, address);
+  const { options } = playbackPlayer();
+  const [order, stop] = options;
+  const invalidOptions = [
+    undefined, null, {}, [], [null, ...options], [[], ...options], [order], [stop],
+    [...options, order], [...options, stop], [...options, { id: 'playbackOrder', type: 'bool', value: true }],
+    [...options, { id: 'stopAfterCurrentTrack', type: 'enum', value: 0 }],
+    ...[
+      { type: undefined }, { type: 'Enum' }, { type: 'bool' },
+      ...[undefined, null, '0', false, -1, 0.5, 3, Number.MAX_SAFE_INTEGER].map((value) => ({ value })),
+      ...[undefined, null, {}, [], Array(101).fill('Default')].map((enumNames) => ({ enumNames })),
+      ...[null, 0, '', ' ', 'n'.repeat(257), 'Default\n', 'Default\u0085', '\ud800'].map((name) => ({ enumNames: [name] })),
+    ].map((patch) => [{ ...order, ...patch }, stop]),
+    ...[
+      { type: undefined }, { type: 'Bool' }, { type: 'enum' },
+      ...[undefined, null, 'false', 0, 1, [], {}].map((value) => ({ value })),
+    ].map((patch) => [order, { ...stop, ...patch }]),
+  ];
+  const invalid = [
+    null, [], {}, { player: null }, { player: [] },
+    ...[
+      { info: undefined }, { info: [] }, { info: { ...PLAYER, name: 'DeaDBeeF' } },
+      { info: { ...PLAYER, version: '' } }, { info: { ...PLAYER, pluginVersion: 'x'.repeat(129) } },
+      ...[undefined, null, '', 0, 'Playing', 'buffering'].map((playbackState) => ({ playbackState })),
+      ...[undefined, null, [], {}, { changePlaylists: 1 }, { changePlaylists: 'true' }].map((permissions) => ({ permissions })),
+      ...invalidOptions.map((options) => ({ options })),
+    ].map((patch) => ({ player: playbackPlayer(patch) })),
+  ];
+  for (payload of invalid) {
+    await assert.rejects(client.getPlaybackState(), expectError('BEEFWEB_INVALID_RESPONSE', 502));
+  }
+  payload = { player: playbackPlayer() };
+  payload.player.options[0].enumNames = Array(100).fill('n'.repeat(256));
+  payload.player.options[0].value = 99;
+  assert.equal((await client.getPlaybackState()).playbackOrder, 'n'.repeat(256));
+});
+
+test('playing and paused require bounded active references while stopped ignores inactive sentinels', { timeout: 10000 }, async (t) => {
+  let player;
+  const hidden = 'fictional-private-active-item';
+  const { address } = await fakeServer(t, (_request, response) => json(response, { player }));
+  const client = await clientFor(t, address);
+  const activeItems = [
+    undefined, null, [], {},
+    ...[undefined, null, 1, '', ' ', '.', '..', 'i'.repeat(257), `${hidden}\0`, '\ud800']
+      .map((playlistId) => ({ playlistId, index: 0 })),
+    ...[undefined, null, '0', false, -1, 0.5, 100000, Number.MAX_SAFE_INTEGER]
+      .map((index) => ({ playlistId: PLAYLIST.id, index })),
+  ];
+  for (const playbackState of ['playing', 'paused']) {
+    for (const activeItem of activeItems) {
+      player = playbackPlayer({ playbackState, activeItem });
+      await assert.rejects(client.getPlaybackState(), expectError('BEEFWEB_INVALID_RESPONSE', 502, [hidden]));
+    }
+    player = playbackPlayer({ playbackState, activeItem: { playlistId: 'i'.repeat(256), index: 0 } });
+    assert.deepEqual((await client.getPlaybackState()).activeItem, { playlistId: 'i'.repeat(256), index: 0 });
+  }
+  for (const activeItem of [...activeItems, { playlistId: '', playlistIndex: -1, index: -1, columns: [hidden] }]) {
+    player = playbackPlayer({ activeItem });
+    assert.equal((await client.getPlaybackState()).activeItem, null);
+  }
+});
+
+test('playback order comes from enum names, never numeric-mode guessing or deprecated contradictions', { timeout: 5000 }, async (t) => {
+  let player = playbackPlayer();
+  const { address } = await fakeServer(t, (_request, response) => json(response, { player }));
+  const client = await clientFor(t, address);
+  const enumNames = ['Shuffle (tracks)', 'Repeat (playlist)', 'Default'];
+  player.options[0].enumNames = enumNames;
+  assert.equal((await client.getPlaybackState()).playbackOrder, 'Shuffle (tracks)');
+  player.options[0].value = 2;
+  assert.equal((await client.getPlaybackState()).playbackOrder, 'Default');
+  for (const legacy of [{ playbackMode: 2 }, { playbackModes: enumNames }, { playbackMode: 2, playbackModes: enumNames }]) {
+    player = { ...playbackPlayer(), ...legacy };
+    player.options[0] = { ...player.options[0], value: 2, enumNames };
+    assert.equal((await client.getPlaybackState()).playbackOrder, 'Default');
+  }
+  const invalidLegacy = [
+    ...[0, '2', null, false, -1, 1.5].map((playbackMode) => ({ playbackMode })),
+    ...[null, {}, [], ['Default', 'Repeat (playlist)', 'Shuffle (tracks)'], ['Shuffle (tracks)', 'Default']]
+      .map((playbackModes) => ({ playbackModes })),
+  ];
+  for (const legacy of invalidLegacy) {
+    player = { ...playbackPlayer(), ...legacy };
+    player.options[0] = { ...player.options[0], value: 2, enumNames };
+    await assert.rejects(client.getPlaybackState(), expectError('BEEFWEB_INVALID_RESPONSE', 502));
+  }
+  player = playbackPlayer({ options: undefined, playbackMode: 0, playbackModes: ['Default'] });
+  await assert.rejects(client.getPlaybackState(), expectError('BEEFWEB_INVALID_RESPONSE', 502));
+});
+
+test('play queues require bounded arrays and full valid references, ignoring unrequested columns', { timeout: 10000 }, async (t) => {
+  let payload;
+  const hidden = 'fictional-private-queue-path';
+  const item = { playlistId: PLAYLIST.id, playlistIndex: 0, itemIndex: 0, columns: [hidden] };
+  const { address } = await fakeServer(t, (_request, response) => json(response, payload));
+  const client = await clientFor(t, address);
+  payload = { playQueue: Array(10000).fill(item) };
+  assert.deepEqual(await client.getPlayQueue(), Array(10000).fill({ playlistId: PLAYLIST.id, itemIndex: 0 }));
+  const invalid = [
+    null, [], {}, { playQueue: null }, { playQueue: {} }, { playQueue: Array(10001).fill(item) },
+    ...[null, [], {},
+      ...[undefined, null, 1, '', ' ', '.', '..', 'i'.repeat(257), `${hidden}\n`, '\ud800']
+        .map((playlistId) => ({ ...item, playlistId })),
+      ...[undefined, null, '0', false, -1, 0.5, Number.MAX_SAFE_INTEGER + 1]
+        .map((playlistIndex) => ({ ...item, playlistIndex })),
+      ...[undefined, null, '0', false, -1, 0.5, 100000, Number.MAX_SAFE_INTEGER]
+        .map((itemIndex) => ({ ...item, itemIndex })),
+    ].map((entry) => ({ playQueue: [entry] })),
+  ];
+  for (payload of invalid) {
+    await assert.rejects(client.getPlayQueue(), expectError('BEEFWEB_INVALID_RESPONSE', 502, [hidden]));
+  }
+  payload = { playQueue: [{ playlistId: 'i'.repeat(256), playlistIndex: 0, itemIndex: 99999 }] };
+  assert.deepEqual(await client.getPlayQueue(), [{ playlistId: 'i'.repeat(256), itemIndex: 99999 }]);
+});
+
+test('only the three fixed authenticated POST routes create, copy singletons in order and explicitly start at zero', { timeout: 5000 }, async (t) => {
+  const credentials = fictionalCredentials();
+  const authorization = `Basic ${Buffer.from(`${credentials.username}:${credentials.password}`).toString('base64')}`;
+  const hidden = 'fictional-private-created-playlist-path';
+  const sourceId = 'source/a?b#c%\\ é🎵';
+  const targetId = '../fictional-output%2f';
+  const sourcePath = 'source%2Fa%3Fb%23c%25%5C%20%C3%A9%F0%9F%8E%B5';
+  const targetPath = '..%2Ffictional-output%252f';
+  const seen = [];
+  let authenticated = true;
+  const { address } = await fakeServer(t, (request, response) => {
+    const chunks = [];
+    request.on('data', (chunk) => chunks.push(chunk));
+    request.on('end', () => {
+      authenticated &&= request.headers.authorization === authorization;
+      seen.push({
+        method: request.method, path: request.url, body: Buffer.concat(chunks).toString('utf8'),
+        contentType: request.headers['content-type'], contentLength: request.headers['content-length'],
+        accept: request.headers.accept,
+      });
+      if (request.url === '/api/playlists/add') {
+        json(response, {
+          ...PLAYLIST, id: targetId, index: 1, title: OUTPUT_TITLE, itemCount: 0, totalTime: 0,
+          isCurrent: false, path: hidden, columns: [hidden],
+        });
+      } else {
+        response.writeHead(204);
+        response.end();
+      }
+    });
+  });
+  const client = await clientFor(t, address, credentials);
+  const created = await client.createOutputPlaylist(OUTPUT_TITLE, { setCurrent: true });
+  assert.deepEqual(created, { id: targetId, title: OUTPUT_TITLE, itemCount: 0, totalTime: 0 });
+  assert.ok(!inspect(created).includes(hidden));
+  const indices = [99999, 0, 4, 1];
+  for (const index of indices) assert.equal(await client.copyPlaylistItem(sourceId, targetId, index), undefined);
+  assert.equal(await client.startPlaylist(targetId, 99, { volume: 0 }), undefined);
+  const expected = [
+    { path: '/api/playlists/add', body: JSON.stringify({ title: OUTPUT_TITLE, setCurrent: false }) },
+    ...indices.map((index) => ({
+      path: `/api/playlists/${sourcePath}/${targetPath}/items/copy`,
+      body: JSON.stringify({ items: [index], targetIndex: -1 }),
+    })),
+    { path: `/api/player/play/${targetPath}/0`, body: '' },
+  ];
+  assert.deepEqual(seen, expected.map(({ path, body }) => ({
+    method: 'POST', path, body, accept: 'application/json',
+    contentType: body === '' ? undefined : 'application/json',
+    contentLength: String(Buffer.byteLength(body)),
+  })));
+  assert.ok(authenticated, 'Every write must use the generated Basic credentials');
+});
+
+test('invalid write inputs are sanitized before transport, including arbitrary titles and multi-index copies', async (t) => {
+  let requests = 0;
+  t.mock.method(http, 'request', () => { requests += 1; throw new Error('fictional-unexpected-write'); });
+  const client = await clientFor(t, 'http://127.0.0.1:1');
+  const titles = [
+    undefined, null, 1, {}, [], '', 'fictional-private-title', 'MobMentality - abcdef012345678',
+    'MobMentality - abcdef01234567890', 'MobMentality - ABCDEF0123456789',
+    'mobmentality - 0123456789abcdef', ` ${OUTPUT_TITLE}`, `${OUTPUT_TITLE} `,
+    `${OUTPUT_TITLE}\n`, `${OUTPUT_TITLE}\0`, `${OUTPUT_TITLE}/api/player/stop`,
+  ];
+  for (const title of titles) {
+    await assert.rejects(client.createOutputPlaylist(title),
+      expectError('INVALID_WRITE_REQUEST', 400, ['fictional-private-title']));
+  }
+  const invalidIds = [
+    undefined, null, 1, {}, [], '', ' ', '.', '..', 'i'.repeat(257),
+    'fictional-private-id\n', 'fictional-private-id\0', 'fictional-private-id\u0085', '\ud800', '\udc00',
+  ];
+  for (const id of invalidIds) {
+    await assert.rejects(client.copyPlaylistItem(id, 'fictional-output', 0), expectError('INVALID_WRITE_REQUEST', 400));
+    await assert.rejects(client.copyPlaylistItem(PLAYLIST.id, id, 0), expectError('INVALID_WRITE_REQUEST', 400));
+    await assert.rejects(client.startPlaylist(id), expectError('INVALID_WRITE_REQUEST', 400, ['fictional-private-id']));
+  }
+  await assert.rejects(client.copyPlaylistItem(PLAYLIST.id, PLAYLIST.id, 0), expectError('INVALID_WRITE_REQUEST', 400));
+  for (const index of [undefined, null, '0', false, [], [0], [4, 1], {}, -1, 0.5, 100000, NaN, Infinity, Number.MAX_SAFE_INTEGER]) {
+    await assert.rejects(client.copyPlaylistItem(PLAYLIST.id, 'fictional-output', index), expectError('INVALID_WRITE_REQUEST', 400));
+  }
+  assert.equal(requests, 0);
+});
+
+test('creation accepts only a top-level PlaylistInfo with the same validation and projection as playlist reads', { timeout: 5000 }, async (t) => {
+  const hidden = 'fictional-private-creation-response';
+  const playlist = { ...PLAYLIST, title: OUTPUT_TITLE, itemCount: 0, totalTime: 0, isCurrent: false, path: hidden };
+  let payload;
+  let requests = 0;
+  const { address } = await fakeServer(t, (_request, response) => {
+    requests += 1;
+    json(response, payload);
+  });
+  const client = await clientFor(t, address);
+  const invalid = [
+    null, [], {}, { playlist }, { playlists: [playlist] },
+    ...[
+      { id: undefined }, { id: '' }, { id: 'i'.repeat(257) }, { id: `${hidden}\0` },
+      { index: undefined }, { index: -1 }, { index: 0.5 }, { index: Number.MAX_SAFE_INTEGER + 1 },
+      { title: undefined }, { title: 't'.repeat(4097) }, { title: `${hidden}\n` },
+      { itemCount: undefined }, { itemCount: -1 }, { itemCount: '0' }, { itemCount: 0.5 },
+      { itemCount: Number.MAX_SAFE_INTEGER + 1 }, { totalTime: undefined }, { totalTime: -1 },
+      { totalTime: '0' }, { totalTime: Infinity }, { isCurrent: undefined }, { isCurrent: 'false' },
+    ].map((patch) => ({ ...playlist, ...patch })),
+  ];
+  for (payload of invalid) {
+    await assert.rejects(client.createOutputPlaylist(OUTPUT_TITLE), expectError('BEEFWEB_INVALID_RESPONSE', 502, [hidden]));
+  }
+  payload = playlist;
+  assert.deepEqual(await client.createOutputPlaylist(OUTPUT_TITLE), {
+    id: PLAYLIST.id, title: OUTPUT_TITLE, itemCount: 0, totalTime: 0,
+  });
+  assert.equal(requests, invalid.length + 1, 'An invalid creation response must never trigger a retry');
+});
+
+test('writes require exact success statuses and sanitize authentication, redirects and errors without retries', { timeout: 10000 }, async (t) => {
+  const hidden = 'fictional-private-write-failure';
+  const credentials = fictionalCredentials();
+  let status;
+  let requests = 0;
+  const { address } = await fakeServer(t, (_request, response) => {
+    requests += 1;
+    response.writeHead(status, { Location: `${address}/${hidden}` });
+    response.end(hidden);
+  });
+  const client = await clientFor(t, address, credentials);
+  const operations = [
+    [() => client.createOutputPlaylist(OUTPUT_TITLE), 204],
+    [() => client.copyPlaylistItem(PLAYLIST.id, 'fictional-output', 0), 200],
+    [() => client.startPlaylist('fictional-output'), 200],
+  ];
+  let attempts = 0;
+  for (const [operation, wrongSuccess] of operations) {
+    const cases = [
+      [401, 'BEEFWEB_AUTHENTICATION_FAILED', 401], [403, 'BEEFWEB_FORBIDDEN', 403],
+      ...[301, 302, 303, 307, 308].map((value) => [value, 'BEEFWEB_REDIRECT', 502]),
+      ...[202, wrongSuccess, 400, 404, 429, 500].map((value) => [value, 'BEEFWEB_ERROR', 502]),
+    ];
+    for (const [upstreamStatus, code, localStatus] of cases) {
+      status = upstreamStatus;
+      attempts += 1;
+      await assert.rejects(operation(), expectError(code, localStatus, [
+        hidden, address, credentials.username, credentials.password,
+      ]));
+    }
+  }
+  assert.equal(requests, attempts);
+});
+
+test('204 writes require a complete empty response and do not attempt JSON parsing', async (t) => {
+  let fixture;
+  let requests = 0;
+  t.mock.method(http, 'request', (_options, callback) => {
+    requests += 1;
+    return stubRequest(() => queueMicrotask(() => {
+      const response = new EventEmitter();
+      response.statusCode = 204;
+      response.headers = fixture.headers ?? {};
+      response.complete = fixture.complete ?? true;
+      response.destroy = () => { response.destroyed = true; };
+      callback(response);
+      if (fixture.body) response.emit('data', Buffer.from(fixture.body));
+      response.emit('end');
+    }));
+  });
+  const client = await clientFor(t, 'http://127.0.0.1');
+  const operations = [
+    () => client.copyPlaylistItem(PLAYLIST.id, 'fictional-output', 0),
+    () => client.startPlaylist('fictional-output'),
+  ];
+  const valid = [{}, { headers: { 'content-length': '0', 'content-encoding': 'identity' } }];
+  const invalid = [
+    { body: 'fictional-private-204-body' }, { body: '{}' }, { body: ' ' }, { complete: false },
+    { headers: { 'content-length': '1' } }, { headers: { 'content-length': '-1' } },
+    { headers: { 'content-length': 'fictional-private-length' } },
+    { headers: { 'content-length': String(MAX_BODY_BYTES + 1) } },
+    { headers: { 'content-encoding': 'gzip' } }, { headers: { 'transfer-encoding': 'chunked' } },
+  ];
+  for (const operation of operations) {
+    for (fixture of valid) assert.equal(await operation(), undefined);
+    for (fixture of invalid) {
+      await assert.rejects(operation(), expectError('BEEFWEB_INVALID_RESPONSE', 502, [
+        'fictional-private-204-body', 'fictional-private-length',
+      ]));
+    }
+  }
+  assert.equal(requests, operations.length * (valid.length + invalid.length));
+});
+
+test('creation retains strict UTF-8, JSON, encoding and 2 MiB response limits', { timeout: 5000 }, async (t) => {
+  const hidden = 'fictional-private-write-body';
+  let mode = 'body';
+  let body;
+  const { address } = await fakeServer(t, (_request, response) => {
+    if (mode === 'advertised') {
+      response.writeHead(200, { 'Content-Length': MAX_BODY_BYTES + 1 });
+      response.flushHeaders();
+    } else if (mode === 'streamed') {
+      response.write(Buffer.alloc(MAX_BODY_BYTES / 2, ' '));
+      response.write(Buffer.alloc(MAX_BODY_BYTES / 2, ' '));
+      response.end(' ');
+    } else {
+      if (mode === 'encoded') response.setHeader('Content-Encoding', 'gzip');
+      response.end(body);
+    }
+  });
+  const client = await clientFor(t, address);
+  for (body of ['', `{${hidden}`, Buffer.from([0xc3, 0x28])]) {
+    await assert.rejects(client.createOutputPlaylist(OUTPUT_TITLE), expectError('BEEFWEB_INVALID_RESPONSE', 502, [hidden]));
+  }
+  body = JSON.stringify({ ...PLAYLIST, title: OUTPUT_TITLE });
+  for (mode of ['encoded', 'advertised', 'streamed']) {
+    await assert.rejects(client.createOutputPlaylist(OUTPUT_TITLE), expectError('BEEFWEB_INVALID_RESPONSE', 502));
+  }
+  mode = 'body';
+  body = Buffer.alloc(MAX_BODY_BYTES, ' ');
+  body.write(JSON.stringify({ ...PLAYLIST, title: OUTPUT_TITLE }));
+  assert.deepEqual(await client.createOutputPlaylist(OUTPUT_TITLE), {
+    id: PLAYLIST.id, title: OUTPUT_TITLE, itemCount: PLAYLIST.itemCount, totalTime: PLAYLIST.totalTime,
+  });
+});
+
+test('connection loss after accepting a write is uncertain, sanitized and never retried or rolled back', { timeout: 5000 }, async (t) => {
+  const accepted = [];
+  const { address } = await fakeServer(t, (request) => {
+    request.resume();
+    request.on('end', () => {
+      accepted.push(request.url);
+      request.socket.destroy();
+    });
+  });
+  const client = await clientFor(t, address);
+  const operations = [
+    () => client.createOutputPlaylist(OUTPUT_TITLE),
+    () => client.copyPlaylistItem(PLAYLIST.id, 'fictional-output', 4),
+    () => client.startPlaylist('fictional-output'),
+  ];
+  for (const operation of operations) {
+    await assert.rejects(operation(), expectError('BEEFWEB_UNREACHABLE', 502, [address, OUTPUT_TITLE, PLAYLIST.id]));
+  }
+  assert.deepEqual(accepted, [
+    '/api/playlists/add', `/api/playlists/${PLAYLIST.id}/fictional-output/items/copy`,
+    '/api/player/play/fictional-output/0',
+  ]);
+});
+
+test('total deadlines also abort writes with missing headers or continuously streamed creation responses', { timeout: 5000 }, async (t) => {
+  let requests = 0;
+  const { address } = await fakeServer(t, (request, response) => {
+    requests += 1;
+    request.resume();
+    if (request.url === '/api/playlists/add') {
+      response.writeHead(200);
+      response.write('{');
+      const interval = setInterval(() => response.write(' '), 5);
+      response.once('close', () => clearInterval(interval));
+      t.after(() => clearInterval(interval));
+    }
+  });
+  const client = await clientFor(t, address, { timeoutMs: 75 });
+  for (const operation of [
+    () => client.createOutputPlaylist(OUTPUT_TITLE),
+    () => client.copyPlaylistItem(PLAYLIST.id, 'fictional-output', 0),
+    () => client.startPlaylist('fictional-output'),
+  ]) {
+    await assert.rejects(operation(), expectError('BEEFWEB_TIMEOUT', 504));
+  }
+  assert.equal(requests, 3, 'Timeouts must never cause write retries');
+});
+
+test('dispose aborts all pending writes and forbids later reads or writes without rollback calls', { timeout: 5000 }, async (t) => {
+  const accepted = [];
+  let receivedAll;
+  const all = new Promise((resolve) => { receivedAll = resolve; });
+  const { address } = await fakeServer(t, (request) => {
+    request.resume();
+    request.on('end', () => {
+      accepted.push(request.url);
+      if (accepted.length === 3) receivedAll();
+    });
+  });
+  const client = await clientFor(t, address, { timeoutMs: 2000 });
+  const operations = [
+    () => client.createOutputPlaylist(OUTPUT_TITLE),
+    () => client.copyPlaylistItem(PLAYLIST.id, 'fictional-output', 0),
+    () => client.startPlaylist('fictional-output'),
+  ];
+  const pending = operations.map((operation) => assert.rejects(operation(), expectError('CONNECTION_CLOSED', 409)));
+  await all;
+  client.dispose();
+  client.dispose();
+  await Promise.all(pending);
+  for (const operation of [...operations, () => client.getPlaybackState(), () => client.getPlayQueue()]) {
+    await assert.rejects(operation(), expectError('CONNECTION_CLOSED', 409));
+  }
+  assert.equal(accepted.length, 3, 'Disposal cannot undo accepted writes and must not send compensating requests');
 });
