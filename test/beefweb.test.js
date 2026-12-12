@@ -1016,7 +1016,14 @@ test('playing and paused require bounded active references while stopped ignores
     player = playbackPlayer({ playbackState, activeItem: { playlistId: 'i'.repeat(256), index: 0 } });
     assert.deepEqual((await client.getPlaybackState()).activeItem, { playlistId: 'i'.repeat(256), index: 0 });
   }
-  for (const activeItem of [...activeItems, { playlistId: '', playlistIndex: -1, index: -1, columns: [hidden] }]) {
+  const locating = { playlistId: '', playlistIndex: -1, index: -1, columns: [hidden] };
+  player = playbackPlayer({ playbackState: 'playing', activeItem: locating });
+  assert.equal((await client.getPlaybackState()).activeItem, null);
+  for (const patch of [{ playlistId: PLAYLIST.id }, { index: 0 }, { playlistIndex: 0 }, { playlistIndex: undefined }]) {
+    player.activeItem = { ...locating, ...patch };
+    await assert.rejects(client.getPlaybackState(), expectError('BEEFWEB_INVALID_RESPONSE', 502, [hidden]));
+  }
+  for (const activeItem of [...activeItems, locating]) {
     player = playbackPlayer({ activeItem });
     assert.equal((await client.getPlaybackState()).activeItem, null);
   }

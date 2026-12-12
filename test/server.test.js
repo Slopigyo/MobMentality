@@ -84,13 +84,15 @@ async function fixture(t, options = {}) {
             state.playback.playbackState = 'playing';
             state.playback.activeItem = { playlistId: start[1], index: 0 };
           } else throw new Error('Unexpected fixture write');
+          if (state.loseWriteResponse) return response.destroy();
           response.writeHead(204).end();
         }
       } catch { response.writeHead(500).end('{}'); }
     } else if (request.method !== 'GET') {
       response.writeHead(405).end();
     } else if (request.url === '/api/player') {
-      response.end(JSON.stringify({ player: { info: player, ...state.playback } }));
+      const reading = state.playback.playbackState === 'playing' ? state.transition?.shift() : null;
+      response.end(JSON.stringify({ player: { info: player, ...state.playback, ...reading } }));
     } else if (request.url === '/api/playqueue') {
       response.end(JSON.stringify({ playQueue: state.queue }));
     } else if (request.url === '/api/playlists') {
@@ -793,15 +795,224 @@ test('idle expiry revokes prepared playback without sending a Start command', as
   assert.equal(f.state.items['out-1'].length, 3);
 });
 
+async function liveFixture(t, options = {}) {
+  let pending;
+  const scheduleLive = (fn) => {
+    assert.ok(!pending, 'only one outstanding check');
+    pending = fn;
+    return () => { if (pending === fn) pending = null; };
+  };
+  const f = await loadedFixture(t, { ...options, scheduleLive });
+  return {
+    ...f,
+    start: () => f.post('/api/live/start', { confirm: true }),
+    status: async () => (await (await f.request('/api/live', { token: f.token })).json()).live,
+    scheduled: () => Boolean(pending),
+    tick() {
+      const check = pending;
+      pending = null;
+      assert.ok(check, 'expected a scheduled check');
+      return check();
+    },
+    writes: () => f.state.requests.filter((r) => r.method === 'POST').map((r) => r.path),
+  };
+}
+
+test('Live starts with no guests, buffers one track and uses applied attendance only for the next open slot', async (t) => {
+  const f = await liveFixture(t);
+  const before = f.state.requests.length;
+  assert.equal((await f.status()).status, 'none');
+  for (const confirm of [undefined, false, 'true']) assert.equal((await f.post('/api/live/start', { confirm })).status, 400);
+  assert.equal(f.state.requests.length, before);
+  const { live } = await (await f.start()).json();
+  assert.equal(live.status, 'running');
+  assert.deepEqual([live.current.id, live.next.id, live.playedCount], ['track-0', 'track-1', 1]);
+  const copy = '/api/playlists/p1/out-1/items/copy';
+  const initial = ['/api/playlists/add', copy, copy, '/api/player/play/out-1/0'];
+  assert.deepEqual(f.writes(), initial);
+  assert.deepEqual(f.state.items['out-1'], playlistItems.p1.slice(0, 2));
+  const count = f.state.requests.length;
+  const { guests } = await (await f.request('/api/simulation/guests', { token: f.token })).json();
+  const guest = guests.find((g) => g.genres.includes('Chill'));
+  const apply = async (groups) => (await (await f.post('/api/simulation', { groups, settings: { variety: 0 } })).json()).simulation;
+  assert.deepEqual((await apply([guest])).history, []);
+  assert.deepEqual(await f.status(), live);
+  assert.equal(f.state.requests.length, count, 'attendance and snapshot are memory-only');
+  await f.tick();
+  assert.deepEqual(f.writes(), initial, 'no extra buffering while the same song plays');
+  f.state.playback.activeItem.index = 1;
+  await f.tick();
+  const after = await f.status();
+  assert.deepEqual([after.current.id, after.next.id, after.playedCount], ['track-1', 'track-0', 2]);
+  assert.deepEqual(f.writes(), [...initial, copy]);
+  assert.deepEqual((await apply([])).history, []);
+  assert.equal((await (await f.post('/api/simulation/next')).json()).simulation.history.length, 1);
+  assert.deepEqual((await (await f.post('/api/simulation/reset')).json()).simulation.history, []);
+  assert.deepEqual(await f.status(), after, 'simulated steps never change observed playback');
+  f.state.playback.activeItem.index = 2;
+  await f.tick();
+  assert.equal((await f.status()).next.id, 'track-2');
+  assert.deepEqual(f.writes(), [...initial, copy, copy]);
+  assert.deepEqual(f.state.items.p1, playlistItems.p1);
+  assert.doesNotMatch(JSON.stringify([live, after]), /path|fingerprint|sourceIndex|references|\.flac|[a-f0-9]{64}/iu);
+  const requests = f.state.requests.length;
+  assert.equal((await (await f.post('/api/live/release')).json()).live.status, 'released');
+  assert.ok(!f.scheduled());
+  assert.equal(f.state.requests.length, requests);
+  assert.equal(f.state.playback.playbackState, 'playing');
+  assert.equal(f.state.items['out-1'].length, 4);
+});
+
+test('Live waits for Beefweb to locate the first playing item, then refills beyond the initial two', async (t) => {
+  const f = await liveFixture(t);
+  const locating = { activeItem: { playlistId: '', playlistIndex: -1, index: -1 } };
+  f.state.transition = [locating];
+  const response = await f.start();
+  const { live, error } = await response.json();
+  assert.equal(response.status, 200, error?.message);
+  assert.equal(live.playedCount, 1);
+  assert.equal(live.status, 'running');
+  assert.equal(f.state.items['out-1'].length, 2);
+  f.state.transition = [locating];
+  f.state.playback.activeItem.index = 1;
+  await f.tick();
+  assert.equal((await f.status()).playedCount, 2);
+  assert.equal(f.state.items['out-1'].length, 3);
+  assert.equal(f.writes().filter((path) => path.startsWith('/api/player/play/')).length, 1);
+  assert.ok(f.scheduled());
+});
+
+test('unresolved or invalid playback locations stop Live with a specific snapshot and no repeat Play', async (t) => {
+  for (const locating of [false, true]) {
+    const f = await liveFixture(t);
+    const activeItem = locating ? { playlistId: '', playlistIndex: -1, index: -1 } : { playlistId: 'private', index: -1 };
+    f.state.transition = Array(6).fill({ activeItem });
+    const response = await f.start();
+    const { live, error } = await response.json();
+    assert.equal(error.code, locating ? 'PLAYBACK_NO_LOCATION' : 'BEEFWEB_INVALID_RESPONSE');
+    assert.deepEqual(await f.status(), live);
+    assert.equal(live.status, 'uncertain');
+    assert.match(live.message, locating ? /cannot identify/ : /Reading playback state/);
+    assert.doesNotMatch(live.message, /private/);
+    assert.equal(f.state.transition.length, locating ? 1 : 5);
+    assert.equal(f.writes().length, 4);
+    assert.equal(live.playedCount, 0);
+    assert.ok(!f.scheduled());
+  }
+});
+
+test('Live and fixed playback share one lease through an in-flight release, including across sessions', async (t) => {
+  const f = await liveFixture(t);
+  const token = (await f.connect()).data.sessionToken;
+  const other = (path, body = {}) => f.request(path, { method: 'POST', token, body });
+  const code = async (pending) => (await (await pending).json()).error.code;
+  const otherStart = () => other('/api/live/start', { confirm: true });
+  assert.equal(await code(otherStart()), 'CATALOG_REQUIRED');
+  await other('/api/source', { playlistId: 'p1' });
+  await other('/api/catalog');
+  assert.equal((await f.post('/api/playback/prepare')).status, 200);
+  assert.equal(await code(f.start()), 'PLAYBACK_RELEASE_REQUIRED');
+  assert.equal(await code(otherStart()), 'PLAYBACK_OWNED');
+  await f.post('/api/playback/release');
+  assert.equal((await f.start()).status, 200);
+  await f.post('/api/playback/release'); // A stale fixed release cannot revoke Live.
+  assert.equal(await code(f.start()), 'PLAYBACK_RELEASE_REQUIRED');
+  assert.equal(await code(f.post('/api/playback/prepare')), 'PLAYBACK_RELEASE_REQUIRED');
+  assert.equal((await f.post('/api/playback/start', { confirm: true })).status, 409);
+  assert.equal(await code(other('/api/playback/prepare')), 'PLAYBACK_OWNED');
+  const gate = Promise.withResolvers();
+  const copying = Promise.withResolvers();
+  f.state.beforeCopy = () => { copying.resolve(); return gate.promise; };
+  f.state.playback.activeItem.index = 1;
+  const inFlight = f.tick();
+  await copying.promise;
+  const count = f.state.requests.length;
+  try {
+    assert.equal((await (await f.post('/api/live/release')).json()).live.status, 'released');
+    assert.equal(await code(otherStart()), 'PLAYBACK_OWNED');
+    assert.equal(await code(f.start()), 'PLAYBACK_RELEASE_REQUIRED');
+  } finally {
+    gate.resolve();
+    await inFlight;
+  }
+  assert.equal(f.state.requests.length, count, 'no later commands after an already-sent copy');
+  assert.equal(f.state.items['out-2'].length, 3);
+  assert.ok(!f.scheduled());
+  assert.equal((await other('/api/playback/prepare')).status, 200);
+});
+
+test('Live stops scheduling checks on manual intervention, source invalidation, disconnect and rejected credentials', async (t) => {
+  for (const reason of ['pause', 'source', 'disconnect', 'auth']) {
+    const f = await liveFixture(t);
+    assert.equal((await f.start()).status, 200);
+    const writes = f.writes();
+    if (reason === 'pause') {
+      f.state.playback.playbackState = 'paused';
+      await f.tick();
+      assert.equal((await f.status()).status, 'yielded');
+    } else if (reason === 'source') {
+      f.state.playlists[0].itemCount += 1;
+      await f.request('/api/playlists', { token: f.token });
+      assert.equal((await f.status()).status, 'released');
+    } else {
+      if (reason === 'auth') { f.state.status = 401; await f.tick(); }
+      else await f.post('/api/disconnect');
+      assert.equal((await f.request('/api/live', { token: f.token })).status, 401);
+    }
+    assert.ok(!f.scheduled(), reason);
+    assert.deepEqual(f.writes(), writes);
+  }
+});
+
+test('only a browser status read renews idle expiry, not the service monitor', async (t) => {
+  let time = 0;
+  const f = await liveFixture(t, { now: () => time });
+  const minute = 60_000;
+  await f.start();
+  time += 20 * minute;
+  assert.equal((await f.status()).status, 'running');
+  time += 20 * minute;
+  await f.tick();
+  assert.ok(f.scheduled());
+  const count = f.state.requests.length;
+  time += 10 * minute;
+  await f.tick();
+  assert.ok(!f.scheduled());
+  assert.equal((await f.request('/api/live', { token: f.token })).status, 401);
+  assert.equal(f.state.requests.length, count);
+});
+
+test('a lost refill acknowledgement blocks both modes without rescheduling or retrying', async (t) => {
+  const f = await liveFixture(t);
+  await f.start();
+  f.state.playback.activeItem.index = 1;
+  f.state.loseWriteResponse = true;
+  await f.tick();
+  assert.equal((await f.status()).status, 'uncertain');
+  assert.ok(!f.scheduled());
+  assert.equal(f.state.items['out-1'].length, 3);
+  assert.equal((await f.start()).status, 409);
+  assert.equal((await f.post('/api/playback/prepare')).status, 409);
+  assert.equal(f.writes().length, 5);
+  await f.post('/api/live/release');
+  assert.equal((await f.status()).status, 'released');
+});
+
 test('new playback and catalog routes keep the existing request-security boundaries', async (t) => {
   const f = await loadedFixture(t);
   const count = f.state.requests.length;
-  for (const path of ['/api/playback/prepare', '/api/playback/start', '/api/playback/release', '/api/catalog/step', '/api/catalog/cancel']) {
+  for (const path of ['/api/playback/prepare', '/api/playback/start', '/api/playback/release', '/api/catalog/step', '/api/catalog/cancel',
+    '/api/live/start', '/api/live/release']) {
     for (const extra of [{ includeOrigin: false }, { includeClient: false }, { headers: { Origin: 'null' } }]) {
       assert.equal((await f.request(path, { method: 'POST', token: f.token, body: {}, ...extra })).status, 403);
     }
   }
   assert.equal((await f.request('/api/playback', { token: f.token, includeClient: false })).status, 403);
   assert.equal((await f.request('/api/playback')).status, 401);
+  assert.equal((await f.request('/api/live', { token: f.token, includeClient: false })).status, 403);
+  assert.equal((await f.request('/api/live')).status, 401);
+  assert.equal((await f.request('/api/live/start', { method: 'POST', body: { confirm: true } })).status, 401);
+  assert.equal((await f.request('/api/live/release', { method: 'POST', body: {} })).status, 401);
+  assert.equal((await f.request('/api/live/start', { token: f.token })).status, 404);
   assert.equal(f.state.requests.length, count);
 });

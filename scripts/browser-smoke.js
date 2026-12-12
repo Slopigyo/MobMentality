@@ -30,6 +30,7 @@ const ALLOWED_UPSTREAM_WRITES = new Set(['/api/playlists/add']);
 const allowedUpstream = (method, path) => method === 'GET' ? ALLOWED_UPSTREAM_PATHS.has(path) : method === 'POST' && ALLOWED_UPSTREAM_WRITES.has(path);
 const SIMULATION_ROUTES = new Set(['/api/simulation', '/api/simulation/guests', '/api/simulation/next', '/api/simulation/reset']);
 const APP_ROUTES = new Set(['/api/connect', '/api/playlists', '/api/source', '/api/disconnect', '/api/catalog', '/api/catalog/step', '/api/catalog/cancel',
+  '/api/live', '/api/live/start', '/api/live/release',
   '/api/playback', '/api/playback/prepare', '/api/playback/start', '/api/playback/release', ...SIMULATION_ROUTES]);
 const HOSTILE_TITLE = '</option><img src="/smoke-xss" onerror="globalThis.__mmSmokeXss=true"><script>globalThis.__mmSmokeXss=true</script>';
 const HOSTILE_TRACK_TITLE = '</h4><img src="/smoke-xss-track" onerror="globalThis.__mmSmokeXss=true"><script>globalThis.__mmSmokeXss=true</script>';
@@ -149,6 +150,7 @@ function makeFixture(resources) {
             ALLOWED_UPSTREAM_WRITES.add(`/api/playlists/${SOURCE_ID}/${id}/items/copy`);
             ALLOWED_UPSTREAM_WRITES.add(`/api/player/play/${id}/0`);
             for (let count = 1; count <= 10; count += 1) ALLOWED_UPSTREAM_PATHS.add(`/api/playlists/${id}/items/0:${count}?${METADATA_QUERY}`);
+            for (const range of ['1:2', '1:3', '2:2']) ALLOWED_UPSTREAM_PATHS.add(`/api/playlists/${id}/items/${range}?${METADATA_QUERY}`);
             response.end(JSON.stringify(output));
             return;
           }
@@ -171,12 +173,16 @@ function makeFixture(resources) {
           return;
         }
         let body;
-        if (request.url === '/api/player') body = { player: { info: PLAYER, playbackState: fixture.playbackState, activeItem: fixture.activeItem,
+        if (request.url === '/api/player') {
+          const locating = fixture.playbackState === 'playing' && fixture.delayLocation;
+          if (locating) fixture.delayLocation = false;
+          body = { player: { info: PLAYER, playbackState: fixture.playbackState,
+          activeItem: locating ? { playlistId: '', playlistIndex: -1, index: -1 } : fixture.activeItem,
           permissions: { changePlaylists: true }, options: [
             { id: 'playbackOrder', type: 'enum', value: 0, enumNames: ['Default', 'Shuffle (tracks)'] },
             { id: 'stopAfterCurrentTrack', type: 'bool', value: false },
           ] } };
-        else if (request.url === '/api/playlists') body = { playlists: fixture.playlists };
+        } else if (request.url === '/api/playlists') body = { playlists: fixture.playlists };
         else if (request.url === '/api/playqueue') body = { playQueue: [] };
         else {
           const match = /^\/api\/playlists\/([^/]+)\/items\/(\d+):(\d+)\?/u.exec(request.url);
@@ -521,7 +527,16 @@ async function simulationAction(page, observed, button, path) {
   return readSimulationUi(page);
 }
 
+async function openDrawer(page, id) {
+  if (!await page.evaluate((key) => document.getElementById(key).open, id)) await page.clickSelector(`#${id} > summary`);
+}
+
+async function openSource(page) {
+  if (await page.evaluate(() => document.getElementById('source-picker').hidden)) await page.click('change-source');
+}
+
 async function loadCatalog(page, fixture, observed) {
+  await openSource(page);
   const count = apiCount(observed, '/api/catalog');
   const upstreamCount = fixture.requests.length;
   await page.click('load-catalog-button');
@@ -592,6 +607,7 @@ async function checkDraftBlocked(page, observed, applied) {
 }
 
 async function advanceSimulation(page, observed) {
+  await openDrawer(page, 'preview-tools');
   const before = await readSimulationUi(page);
   check(before.queue.length > 0, 'The simulator had no first preview track to advance.');
   const after = await simulationAction(page, observed, 'next-track-button', '/api/simulation/next');
@@ -649,6 +665,8 @@ async function exerciseSimulator(page, fixture, observed) {
   await checkLiteralTracks(page);
   const upstreamCount = fixture.requests.length;
   const group = '#groups > [data-group-id]';
+  await openDrawer(page, 'mix-tools');
+  await openDrawer(page, 'taste-tools');
   await page.click('add-group-button');
   await page.fill(`${group} [data-field="name"]`, 'Fictional early guests');
   await page.fill(`${group} [data-field="count"]`, '4');
@@ -752,6 +770,7 @@ async function exerciseSimulator(page, fixture, observed) {
   for (const field of ['itemCount', 'totalTime']) {
     const original = source[field];
     source[field] += 1;
+    await openSource(page);
     await page.click('refresh-button');
     await page.waitFor(() => !document.getElementById('refresh-button').matches(':disabled')
       && document.getElementById('simulator-panel').dataset.state === 'empty'
@@ -768,6 +787,7 @@ async function exerciseSimulator(page, fixture, observed) {
 }
 
 async function exercisePlayback(page, fixture, observed) {
+  await openDrawer(page, 'playback-panel');
   const waitState = (expected) => page.waitFor((status) => document.getElementById('playback-panel').dataset.state === status
     && document.getElementById('playback-panel').getAttribute('aria-busy') === 'false', 'Playback state did not settle as expected.', expected);
   const starts = () => fixture.requests.filter((r) => r.method === 'POST' && r.path.startsWith('/api/player/play/')).length;
@@ -776,8 +796,9 @@ async function exercisePlayback(page, fixture, observed) {
   check(fixture.outputCount === 1 && starts() === 0 && fixture.playbackState === 'stopped', 'Preparing output started audio or failed to create a fresh playlist.');
   check(await page.evaluate(() => document.querySelectorAll('#playback-list > li').length === 4
     && document.getElementById('start-playback-button').matches(':disabled')
-    && !document.getElementById('playback-confirm').checked
+    && !document.getElementById('playback-confirm').checked && document.getElementById('live-start').disabled
     && document.querySelector('#playback-list img, #playback-list script') === null), 'The prepared list, confirmation gate or literal metadata rendering was incorrect.');
+  await openDrawer(page, 'mix-tools');
   await page.fill('#variety', '40');
   check(await page.evaluate(() => document.getElementById('start-playback-button').matches(':disabled')), 'A draft edit left Start armed.');
   await simulationAction(page, observed, 'apply-simulation-button', '/api/simulation');
@@ -816,7 +837,90 @@ async function exercisePlayback(page, fixture, observed) {
   await page.checkPrivateState();
 }
 
+async function exerciseLive(page, fixture, observed) {
+  const count = (path) => apiCount(observed, path);
+  const selections = count('/api/source');
+  const loads = count('/api/catalog');
+  const writes = () => fixture.requests.filter((r) => r.method === 'POST').map((r) => r.path);
+  const before = writes().length;
+  await page.click('load-all-button');
+  await waitApplied(page, 'Load ALL MUSIC did not select and load a catalog.');
+  check(count('/api/source') === selections + 1 && count('/api/catalog') === loads + 1 && writes().length === before
+    && await page.evaluate(() => document.getElementById('load-all-button').hidden
+      && !document.getElementById('live-start').disabled && !document.getElementById('quick-guests').childElementCount),
+  'The ALL MUSIC shortcut changed the player, required setup, or remained armed for reload.');
+  check(await page.evaluate(() => document.getElementById('source-picker').hidden
+    && ['mix-tools', 'preview-tools', 'playback-panel', 'live-info'].every((id) => !document.getElementById(id).open)
+    && !document.getElementById('queue-list').checkVisibility() && !document.getElementById('live-release').checkVisibility()),
+  'Loading did not collapse setup or separate the simulator from Live controls.');
+  fixture.playbackState = 'stopped';
+  fixture.activeItem = null;
+  fixture.delayLocation = true;
+  const applies = count('/api/simulation');
+  await page.click('live-start');
+  await page.waitFor(() => document.getElementById('live-panel').dataset.state === 'running'
+    && !document.getElementById('generate-guests-button').disabled, 'One-click Live Party did not start.');
+  const id = fixture.activeItem?.playlistId;
+  const items = fixture.outputs.get(id);
+  const copy = `/api/playlists/${SOURCE_ID}/${id}/items/copy`;
+  check(same(writes().slice(before), ['/api/playlists/add', copy, copy, `/api/player/play/${id}/0`])
+    && count('/api/simulation') === applies && items.length === 2 && fixture.playbackState === 'playing'
+    && await page.evaluate((title) => document.getElementById('live-current').textContent.includes('Fictional midnight')
+      && document.getElementById('live-next').textContent.includes(title) && !document.querySelector('#live-panel img, #live-panel script')
+      && ['live-start', 'prepare-playback-button', 'load-catalog-button', 'playlist-select'].every((key) => document.getElementById(key).matches(':disabled')), HOSTILE_TRACK_TITLE),
+  'Live did not start once with a literal, one-song buffer and competing actions locked.');
+  await page.click('generate-guests-button');
+  await page.waitFor(() => document.querySelector('#quick-guests [data-attendance="outside"] button:enabled') !== null,
+    'Quick Party was locked during Live.');
+  const guest = '#quick-guests > li:first-child';
+  await page.clickSelector(guest + ' button');
+  await waitApplied(page, 'Join did not apply during Live.');
+  await openDrawer(page, 'mix-tools');
+  await page.fill('#variety', '12');
+  check(count('/api/simulation') === applies + 1, 'Slider input applied before release.');
+  await page.fill('#variety', '12', 'change');
+  await waitApplied(page, 'Live slider release did not apply.');
+  await page.fill('#policy', 'diplomacy', 'change');
+  await waitApplied(page, 'Live policy change did not apply.');
+  check(count('/api/simulation') === applies + 3 && items.length === 2 && await page.evaluate((selector) =>
+    document.querySelector(selector).dataset.attendance === 'here' && document.getElementById('variety').value === '12'
+      && document.getElementById('policy').value === 'diplomacy', guest), 'Settings lost the guest or replaced buffered music.');
+  async function advance(index) {
+    const tick = fixture.pendingLive;
+    check(typeof tick === 'function', 'The Live service did not schedule its next check.');
+    fixture.pendingLive = null;
+    fixture.activeItem.index = index;
+    await tick();
+    check(items.length === index + 2 && writes().at(-1) === copy, 'Live did not refill the next open slot.');
+  }
+  await advance(1);
+  await page.waitFor((title) => document.getElementById('live-current').textContent.includes(title)
+    && !document.getElementById('live-check').disabled, 'The browser did not automatically refresh Live status.', HOSTILE_TRACK_TITLE);
+  await page.clickSelector(guest + ' button');
+  await waitApplied(page, 'Leave did not apply during Live.');
+  await advance(2);
+  const requests = fixture.requests.length;
+  await openDrawer(page, 'live-info');
+  await page.click('live-check');
+  await page.waitFor(() => document.getElementById('live-output').textContent.includes('4 entries')
+    && !document.getElementById('live-release').disabled, 'Manual Live snapshot did not show the refill.');
+  await openDrawer(page, 'taste-tools');
+  await page.fill('#host-artists-input', ARTISTS[0]);
+  await page.fill('#host-influence', '80', 'change');
+  check(count('/api/simulation') === applies + 4 && await page.evaluate(() =>
+    document.getElementById('simulator-panel').dataset.state === 'draft' && !document.getElementById('history-list').childElementCount),
+  'Live submitted an unfinished manual draft or inserted audio in simulated history.');
+  await page.click('live-release');
+  await page.waitFor(() => document.getElementById('live-panel').dataset.state === 'released'
+    && !document.getElementById('load-catalog-button').disabled, 'Release did not end Live and unlock the source.');
+  check(!fixture.pendingLive && count('/api/live/start') === 1 && count('/api/live') >= 2 && count('/api/live/release') === 1
+    && fixture.requests.length === requests && writes().length === before + 6 && fixture.playbackState === 'playing'
+    && fixture.outputs.get(id)?.length === 4, 'Live repeated Start or Check/Release modified playback or removed the output.');
+  await page.checkPrivateState();
+}
+
 async function exerciseCatalogCancellation(page, fixture, observed) {
+  await openSource(page);
   fixture.playlists.push({ id: LARGE_ID, index: fixture.playlists.length, title: 'Fictional large catalog', itemCount: 101, totalTime: 0, isCurrent: false });
   await page.click('refresh-button');
   await page.waitFor(() => !document.getElementById('refresh-button').matches(':disabled'), 'Large source refresh did not finish.');
@@ -928,6 +1032,7 @@ async function exerciseUi(bidi, appOrigin, fixtureOrigin, fixture, observed, sig
   await exerciseCatalogCancellation(page, fixture, observed);
   selections += 2;
 
+  await openSource(page);
   const originalPlaylists = fixture.playlists.map((playlist) => ({ ...playlist }));
   fixture.playlists = fixture.playlists.filter((playlist) => playlist.id !== SOURCE_ID)
     .map((playlist, index) => ({ ...playlist, index }));
@@ -971,6 +1076,7 @@ async function exerciseUi(bidi, appOrigin, fixtureOrigin, fixture, observed, sig
   await loadCatalog(page, fixture, observed);
   await advanceSimulation(page, observed);
   fixture.forceUnauthorized = true;
+  await openSource(page);
   await page.click('refresh-button');
   await waitAuthError();
   await page.checkPrivateState();
@@ -980,11 +1086,10 @@ async function exerciseUi(bidi, appOrigin, fixtureOrigin, fixture, observed, sig
   await checkSimulatorCleared(page);
   fixture.forceUnauthorized = false;
 
+  fixture.playlists.find((playlist) => playlist.id === SOURCE_ID).title = 'All Music';
   await connect();
   await waitConnected();
-  await selectSource();
-  await loadCatalog(page, fixture, observed);
-  await advanceSimulation(page, observed);
+  await exerciseLive(page, fixture, observed);
   await disconnect();
   check(observed.api.every((request) => request.valid), 'An app API request omitted required headers/Origin, used an unexpected route, or used the wrong method.');
   check([...APP_ROUTES].every((route) => apiCount(observed, route) > 0), 'Not every fixed app route was exercised.');
@@ -1079,7 +1184,13 @@ async function main() {
     const module = await bounded(import(new URL('../src/server.js', import.meta.url)), 10_000,
       'src/server.js must be available and export async createApp() before this check can run.', signal);
     check(typeof module.createApp === 'function', 'src/server.js must export async createApp().');
-    const app = trackServer(await bounded(module.createApp(), 10_000, 'createApp() did not finish.', signal), resources);
+    // Drive checks only between UI actions so the simulation-only upstream assertions remain exact.
+    const scheduleLive = (fn) => {
+      check(!fixture.pendingLive, 'The service scheduled overlapping Live checks.');
+      fixture.pendingLive = fn;
+      return () => { if (fixture.pendingLive === fn) fixture.pendingLive = null; };
+    };
+    const app = trackServer(await bounded(module.createApp({ scheduleLive }), 10_000, 'createApp() did not finish.', signal), resources);
     check(!app.listening, 'createApp() must return an unbound server for the isolated smoke check.');
     const observed = { api: [], xssRequests: 0 };
     app.on('request', (request, response) => {
@@ -1092,7 +1203,7 @@ async function main() {
         valid: known && request.headers['x-mobmentality-client'] === '1'
           && (authenticated ? typeof request.headers['x-mobmentality-session'] === 'string'
             && request.headers['x-mobmentality-session'].length > 0 : request.headers['x-mobmentality-session'] === undefined)
-          && request.method === (['/api/playlists', '/api/playback', '/api/simulation/guests'].includes(request.url) ? 'GET' : 'POST')
+          && request.method === (['/api/playlists', '/api/playback', '/api/live', '/api/simulation/guests'].includes(request.url) ? 'GET' : 'POST')
           && (request.method === 'GET' || (request.headers['content-type'] === 'application/json'
             && request.headers.origin === `http://127.0.0.1:${app.address().port}`)),
       };
@@ -1130,7 +1241,7 @@ async function main() {
   const exitCode = failure ? 1 : 0;
   const message = failure
     ? `FAIL: Firefox browser smoke — ${failure}\n`
-    : 'PASS: Firefox browser smoke — connection/source; catalog counts, choices and literal labels; draft/apply policies and preferences; exact single-step history, restart and lost-response recovery; reload/count/duration/removal invalidation; auth/disconnect cleanup and empty storage; progress/cancellation; explicit prepare/confirm/Start, lost-response recovery and release; narrow authenticated fixture-only upstream routes.\n';
+    : 'PASS: Firefox browser smoke — connection/source; catalog counts, choices and literal labels; draft/apply policies and preferences; exact single-step history, restart and lost-response recovery; reload/count/duration/removal invalidation; auth/disconnect cleanup and empty storage; progress/cancellation; fixed prepare/confirm/Start, lost-response recovery and release; ALL MUSIC shortcut, Live start, attendance, settings, refill, status and release; narrow authenticated fixture-only upstream routes.\n';
   // Cleanup is complete; do not let an unexpected timer in the imported app hang this optional command.
   await new Promise((resolvePromise) => (failure ? process.stderr : process.stdout).write(message, resolvePromise));
   process.exit(exitCode);
