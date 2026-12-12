@@ -5,343 +5,249 @@
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="color-scheme" content="dark">
     <meta name="referrer" content="no-referrer">
-    <title>MobMentality · Host console</title>
+    <title>MobMentality · Live Party</title>
     <link rel="stylesheet" href="/styles.css">
     <script type="module" src="/app.js"></script>
   </head>
   <body>
-    <a class="skip-link" href="#main-content">Skip to host console</a>
+    <a class="skip-link" href="#main-content">Skip to controls</a>
     <div class="app-shell">
       <header class="masthead">
         <div class="brand">
           <span class="brand-mark" aria-hidden="true"><span></span><span></span><span></span></span>
-          <div>
-            <p class="brand-name">MobMentality</p>
-            <p class="brand-caption">Host console</p>
-          </div>
+          <h1 class="brand-name">MobMentality</h1>
         </div>
-        <span class="badge">Preview by default · playback opt-in</span>
+        <div id="connection-details" hidden>
+          <span id="player-name">Not connected</span>
+          <button id="disconnect-button" class="button button-secondary" type="button" aria-describedby="disconnect-help" disabled>Disconnect</button>
+        </div>
       </header>
 
       <main id="main-content" tabindex="-1">
-        <section class="intro" aria-labelledby="page-title">
-          <p class="eyebrow">Connection · source · simulation · optional playback</p>
-          <h1 id="page-title">Start with your music.</h1>
-          <p class="intro-copy">Choose a source playlist and explore how a simulated crowd changes the next picks. Preview without audio by default. Optionally prepare a dedicated output playlist, review its actual tracks, then explicitly start real playback.</p>
-        </section>
-
-        <noscript>
-          <div class="notice notice-warning">
-            JavaScript is required for this console. Connection, simulator and playback controls are disabled; no credentials will be submitted by this form and no playback can start.
-          </div>
-        </noscript>
-
-        <div id="connection-indicator" class="connection-indicator" data-state="disconnected">
-          <span class="status-dot" aria-hidden="true"></span>
-          <p id="connection-status" role="status" aria-live="polite" aria-atomic="true">Not connected. Enter your Beefweb details to begin.</p>
+        <noscript>JavaScript is required to connect.</noscript>
+        <div id="connection-indicator" class="visually-hidden" data-state="disconnected">
+          <p id="connection-status" role="status" aria-atomic="true">Not connected.</p>
         </div>
-
         <div id="error-panel" class="notice notice-error" hidden>
-          <p class="notice-title">The request could not be completed</p>
-          <p id="error-message" role="alert" aria-live="assertive" aria-atomic="true" tabindex="-1"></p>
+          <p id="error-message" role="alert" aria-atomic="true" tabindex="-1"></p>
           <div id="disconnect-recovery" class="disconnect-recovery" hidden>
-            <p id="recovery-help">The local service did not confirm disconnection. Try Disconnect again, or clear this tab only. Clearing this tab cannot confirm session deletion on the service; an abandoned session expires after 30 minutes of inactivity. Neither action stops audio or removes a created output playlist. Stop playback yourself in foobar2000 if needed.</p>
+            <p id="recovery-help">Try Disconnect again. Clearing this tab alone may leave the service running for up to 30 minutes. Neither action stops audio.</p>
             <button id="clear-local-button" class="button button-secondary" type="button" aria-describedby="recovery-help" disabled>Clear this tab only</button>
           </div>
         </div>
 
-        <div class="console-grid">
-          <section id="connection-panel" class="panel" aria-labelledby="connection-heading">
-            <header class="panel-heading">
-              <span class="step-index" aria-hidden="true">01</span>
-              <div>
-                <h2 id="connection-heading">Connect to Beefweb</h2>
-                <p>Your player, through the local service.</p>
+        <form id="connection-form" class="panel setup" method="post" action="/" autocomplete="off" aria-labelledby="connection-heading">
+          <h2 id="connection-heading">Connect to Beefweb</h2>
+          <fieldset id="connection-fields" disabled>
+            <legend class="visually-hidden">Connection details</legend>
+            <div class="field">
+              <label for="address">Beefweb address</label>
+              <input id="address" name="address" type="url" value="http://127.0.0.1:8880" autocomplete="off" autocapitalize="none" spellcheck="false" inputmode="url" required aria-describedby="endpoint-warning">
+            </div>
+            <div class="credential-grid">
+              <div class="field">
+                <label for="username">Username</label>
+                <input id="username" name="username" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" required>
               </div>
-            </header>
-
-            <form id="connection-form" method="post" action="/" autocomplete="off" aria-describedby="credential-policy">
-              <fieldset id="connection-fields" disabled>
-                <legend class="visually-hidden">Your Beefweb connection details</legend>
-                <div class="field">
-                  <label for="address">Beefweb address</label>
-                  <input id="address" name="address" type="url" value="http://127.0.0.1:8880" autocomplete="off" autocapitalize="none" spellcheck="false" inputmode="url" required aria-describedby="address-help endpoint-warning">
-                  <p id="address-help" class="field-help">Use the base address, without embedded credentials or query parameters.</p>
-                </div>
-
-                <div id="endpoint-warning" class="notice notice-warning">
-                  <p class="notice-title">Only connect to an endpoint you trust.</p>
-                  <p>The local service sends your credentials to the address above. Loopback is recommended when the service and foobar2000 run on the same computer. HTTP over a LAN sends credentials and traffic unencrypted.</p>
-                </div>
-
-                <div class="credential-grid">
-                  <div class="field">
-                    <label for="username">Username</label>
-                    <input id="username" name="username" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" required>
-                  </div>
-                  <div class="field">
-                    <label for="password">Password</label>
-                    <input id="password" name="password" type="password" autocomplete="off" required aria-describedby="password-help">
-                  </div>
-                </div>
-                <p id="password-help" class="field-help">Use your own Beefweb credentials. Both fields are cleared when you submit; neither is remembered by this app.</p>
-
-                <div class="actions">
-                  <button id="connect-button" class="button button-primary" type="submit" disabled>Test connection</button>
-                  <span class="action-note">Reads player details &amp; playlists</span>
-                </div>
-              </fieldset>
-            </form>
-
-            <div id="connection-details" hidden>
-              <p class="section-caption">Details reported by the connection test</p>
-              <dl class="connection-facts">
-                <div><dt>Player</dt><dd id="player-name">Not connected</dd></div>
-                <div><dt>Player version</dt><dd id="player-version">—</dd></div>
-                <div><dt>Beefweb version</dt><dd id="plugin-version">—</dd></div>
-                <div class="address-fact"><dt>Endpoint</dt><dd id="connected-address">—</dd></div>
-              </dl>
-              <div class="disconnect-actions">
-                <button id="disconnect-button" class="button button-secondary" type="button" aria-describedby="disconnect-help" disabled>Disconnect</button>
-                <p id="disconnect-help" class="field-help">Ends this app session, releases further playback commands and asks the local service to forget its credentials. It does not stop audio or delete any created output playlist; those remain in foobar2000.</p>
+              <div class="field">
+                <label for="password">Password</label>
+                <input id="password" name="password" type="password" autocomplete="off" required>
               </div>
             </div>
+            <p id="endpoint-warning" class="field-help">Use a trusted address. HTTP over a LAN sends credentials unencrypted. This app keeps them in memory only.</p>
+            <button id="connect-button" class="button button-primary" type="submit" disabled>Connect</button>
+          </fieldset>
+        </form>
 
-            <p id="credential-policy" class="panel-footnote">After submission, the local service retains credentials in memory only. Disconnect clears them; the session expires after <strong>30 minutes of inactivity</strong>.</p>
-          </section>
-
-          <section id="source-panel" class="panel" aria-labelledby="source-heading">
-            <header class="panel-heading">
-              <span class="step-index" aria-hidden="true">02</span>
-              <div>
-                <h2 id="source-heading">Choose a source</h2>
-                <p>A playlist reference, not a playback command.</p>
-              </div>
-            </header>
-
+        <section id="source-panel" class="panel" aria-label="Music source" hidden>
+          <div class="section-heading">
+            <h2 id="source-heading">Choose your music</h2>
+            <p id="catalog-status" role="status" aria-atomic="true" tabindex="-1"></p>
+            <button id="change-source" class="button button-secondary" type="button" aria-controls="source-picker" aria-expanded="false" hidden>Change source</button>
+          </div>
+          <div id="source-picker">
             <form id="source-form" method="post" action="/">
               <fieldset id="source-fields" disabled>
-                <legend class="visually-hidden">Source playlist selection</legend>
-                <div class="field">
-                  <label for="playlist-select">Source playlist</label>
-                  <select id="playlist-select" name="playlistId" required aria-describedby="playlist-summary playlist-help" disabled>
-                    <option value="" selected disabled>Connect to load playlists</option>
-                  </select>
-                  <p id="playlist-summary" class="field-help">Connect to see a read-only snapshot of your playlists.</p>
-                </div>
-                <p id="playlist-help" class="field-help">Choosing an option does not save it. A uniquely named, nonempty ALL MUSIC is suggested in the dropdown only. Use Select source, then Load source catalog explicitly. Empty playlists are listed but cannot be used.</p>
-                <p class="field-help">For a library-wide source, use a normal playlist you populate or an existing autoplaylist maintained by foobar2000. The name ALL MUSIC does not tell us which it is. This console neither creates nor converts a source playlist.</p>
+                <legend class="visually-hidden">Choose a playlist</legend>
+                <label class="visually-hidden" for="playlist-select">Source playlist</label>
+                <select id="playlist-select" name="playlistId" required aria-describedby="playlist-summary" disabled></select>
                 <div class="actions">
                   <button id="select-source-button" class="button button-primary" type="submit" disabled>Select source</button>
+                  <button id="load-all-button" class="button button-primary" type="submit" hidden disabled>Load ALL MUSIC</button>
+                  <button id="load-catalog-button" class="button button-primary" type="button" disabled>Load source catalog</button>
                   <button id="refresh-button" class="button button-secondary" type="button" disabled>Refresh playlists</button>
                 </div>
               </fieldset>
             </form>
-
-            <section id="selected-summary" class="source-summary" data-state="empty" aria-labelledby="selection-heading">
-              <h3 id="selection-heading" class="eyebrow">App-only selection</h3>
-              <p id="source-status" role="status" aria-live="polite" aria-atomic="true" tabindex="-1">No source selected. Connect to load your playlists.</p>
-              <p class="field-help">Selecting a source never changes foobar2000’s active playlist, playback queue, music files or tags.</p>
-            </section>
-
-            <p class="panel-footnote">This is a metadata snapshot, not a live monitor. Refresh is manual; requests are never automatically retried.</p>
-          </section>
-        </div>
-
-        <section id="simulator-panel" class="panel simulator-panel" aria-labelledby="simulator-heading">
-          <header class="panel-heading">
-            <span class="step-index" aria-hidden="true">03</span>
-            <div>
-              <h2 id="simulator-heading">Read-only party simulator</h2>
-              <p>Invent a crowd. Compare policies. No track is played or queued in foobar2000.</p>
+            <div id="selected-summary" data-state="empty">
+              <p id="source-status" class="field-help" role="status" tabindex="-1"></p>
             </div>
-          </header>
-
-          <div class="catalog-actions">
-            <button id="load-catalog-button" class="button button-primary" type="button" aria-describedby="catalog-help catalog-lifecycle" disabled>Load source catalog</button>
-            <button id="cancel-catalog-button" class="button button-secondary" type="button" aria-describedby="catalog-help" disabled>Cancel load</button>
-            <p id="catalog-status" role="status" aria-live="polite" aria-atomic="true" tabindex="-1">Select a source above, then explicitly load its metadata.</p>
-          </div>
-          <progress id="catalog-progress" class="catalog-progress" value="0" max="100000" aria-label="Source entries loaded" aria-describedby="catalog-status" hidden></progress>
-          <p id="catalog-help" class="field-help">Load up to 100,000 source entries in sequential pages of 100, with a five-minute load budget and 32 MiB estimated metadata budget, not a total RAM cap. Oversized or incomplete loads are rejected, not truncated. Each Beefweb request is bounded to five seconds; an in-flight read may finish after Cancel or the load deadline. No partial catalog is used. Raw paths are briefly read and hashed for server-side verification; only track tags and duration are displayed.</p>
-          <p id="catalog-lifecycle" class="field-help">Every load/reload clears the old catalog, scenario and simulated history before trying, even if it fails or is cancelled. Source changes or an invalidated refresh require a new load. These changes, simulation Apply/Next/Restart, disconnect and expiry revoke any prepared Start permission, without stopping audio or deleting output. A lost page response is never retried; load again.</p>
-
-          <section class="editor-section quick-party" aria-labelledby="quick-heading">
-            <div class="section-heading">
-              <h3 id="quick-heading">Quick Party</h3>
-              <span class="badge">Simulation only</span>
-            </div>
-            <p id="quick-help" class="field-help">Generate up to six fictional guests from this catalog. Everyone starts outside. Join or Leave updates the next picks immediately; guests keep their tastes when they leave. Moving a guest revokes a prepared Start, but never changes audio or simulated history.</p>
-            <div class="actions">
-              <button id="generate-guests-button" class="button button-primary" type="button" aria-describedby="quick-help quick-status" disabled>Generate guests</button>
-              <a href="#results-heading">See explained picks</a>
-            </div>
-            <p id="quick-status" class="field-help" role="status" aria-atomic="true" tabindex="-1">Load a catalog to generate guests.</p>
-            <ul id="quick-guests" aria-label="Fictional guest roster"></ul>
-            <p id="quick-preview" class="draft-status" aria-live="polite" hidden></p>
-          </section>
-
-          <div id="catalog-details" class="catalog-details" hidden>
-            <dl id="catalog-counts" class="simulator-facts"></dl>
-            <p id="catalog-choices-note" class="field-help">Suggestions contain at most the first 1,000 artists and 1,000 genres. You can type any whole value; scoring uses the full catalog.</p>
-            <h3 id="coverage-heading">Metadata coverage</h3>
-            <p class="field-help">Counts below refer to deduplicated catalog tracks, not source entries. A “?” tag is treated as missing.</p>
-            <dl id="catalog-coverage" class="simulator-facts coverage-facts" aria-labelledby="coverage-heading"></dl>
             <details class="explanation">
-              <summary>How duplicates and preference matches work</summary>
-              <p>Known paths use path-hash/tag/duration fingerprints: identical fingerprints collapse, but different known paths remain distinct even with identical tags. Only missing-path entries use case-folded artist/title/genre/duration matching when artist, title and duration are known; incomplete ones stay separate. Missing or shared paths are excluded from playback, even if identical duplicate rows collapsed, because subsong identity is unverified.</p>
-              <p>Preferences match whole artist or genre strings after trimming and lowercasing. Commas are part of a value, never separators. This is tag matching, not a claim about a person’s identity or musical taste.</p>
+              <summary>Source and connection details</summary>
+              <p id="playlist-summary"></p>
+              <p>For your whole library, use a playlist named ALL MUSIC. Loading reads tags and durations, not audio. Paths are hashed locally to verify copies. Missing or shared paths are preview-only.</p>
+              <p>Limit: 100,000 entries, 32 MiB estimated metadata, five minutes. Reload clears the party and preview even on failure or cancellation.</p>
+              <dl class="connection-facts">
+                <div><dt>Player version</dt><dd id="player-version">—</dd></div>
+                <div><dt>Beefweb version</dt><dd id="plugin-version">—</dd></div>
+                <div class="address-fact"><dt>Endpoint</dt><dd id="connected-address">—</dd></div>
+              </dl>
+              <p id="disconnect-help">Disconnect ends automation and forgets credentials, not audio or output playlists. Closing the tab alone can leave Live running until the 30-minute idle timeout.</p>
+              <div id="catalog-details" class="catalog-details" hidden>
+                <dl id="catalog-counts" class="simulator-facts"></dl>
+                <p id="catalog-choices-note"></p>
+                <h3>Metadata coverage</h3>
+                <dl id="catalog-coverage" class="simulator-facts coverage-facts"></dl>
+              </div>
             </details>
           </div>
+          <progress id="catalog-progress" class="catalog-progress" value="0" max="100000" aria-label="Source entries loaded" hidden></progress>
+          <button id="cancel-catalog-button" class="button button-secondary" type="button" hidden disabled>Cancel load</button>
+        </section>
 
-          <form id="scenario-form" method="post" action="/" autocomplete="off" aria-describedby="scenario-help" novalidate>
-            <fieldset id="simulation-fields" disabled>
-              <legend class="visually-hidden">Edit the simulated crowd, host preferences and policy</legend>
-              <section class="editor-section" aria-labelledby="groups-heading">
-                <div class="section-heading">
-                  <h3 id="groups-heading">Manual groups</h3>
-                  <p id="draft-attendees" class="field-help">0 groups · 0 attendees</p>
-                </div>
-                <p id="scenario-help" class="field-help">Optional: build your own fictional groups here. Manual edits take effect on Apply changes. Each Quick Party guest who joins uses one group slot and one attendee; manage them in the roster above. Combined limits: 12 groups, 1–500 people per group and 2,000 attendees in total. Names: 1–80 characters.</p>
-                <p id="empty-groups" class="empty-state">No manual groups. Add a group to give several people the same tastes, or just use Quick Party above.</p>
-                <div id="groups" class="groups"></div>
-                <button id="add-group-button" class="button button-secondary" type="button" disabled>Add group</button>
-              </section>
+        <section id="simulator-panel" class="simulator-panel" aria-label="Party controls" hidden>
+          <section id="live-panel" class="live-panel" aria-labelledby="live-heading" data-state="none">
+            <div class="section-heading">
+              <h2 id="live-heading">Live Party</h2>
+              <span id="live-badge" class="badge">Ready</span>
+            </div>
+            <dl id="live-tracks" class="simulator-facts" hidden>
+              <div><dt>Now playing</dt><dd id="live-current"></dd></div>
+              <div><dt>Up next</dt><dd id="live-next"></dd></div>
+            </dl>
+            <p id="live-status" role="status" aria-atomic="true" tabindex="-1"></p>
+            <div class="actions">
+              <button id="live-start" type="button" class="button button-primary" aria-describedby="live-status" disabled>Start Live Party</button>
+              <button id="live-release" type="button" class="button button-secondary" aria-describedby="live-release-help" hidden disabled>Release Live Party</button>
+              <span id="live-release-help" class="field-help" hidden>Ends refills, not audio.</span>
+            </div>
+            <details id="live-info" class="inline-info">
+              <summary>Playback details</summary>
+              <p id="live-output" hidden></p>
+              <button id="live-check" type="button" class="button button-secondary" hidden disabled>Check live status</button>
+              <p>Start creates a new playlist and plays real audio. Stop foobar2000 first, clear its explicit queue, choose Default order and turn off Stop after current. Playlist changes must be allowed.</p>
+              <p>Keep this tab open. The service buffers one song ahead. Leave the source and output unchanged: checks and writes aren't atomic. A pause, stop or unexpected change ends refills.</p>
+              <p>Check reads the service snapshot, not the player. Release before closing the tab or refills may continue for 30 minutes. Output stays in foobar2000; an in-flight request can still finish.</p>
+            </details>
+          </section>
 
-              <section class="editor-section" aria-labelledby="host-heading">
-                <h3 id="host-heading">Host preferences</h3>
-                <p id="preferences-help" class="field-help">Type an artist/genre or choose a suggestion, then choose Add (or press Enter). Add one whole value at a time; keep commas intact. Suggestions are limited to the first 1,000 values per list, not necessarily all available values. You can still type a whole value not suggested; it is scored against the full catalog. Maximum 16 values per list, 1–1,024 characters each. Remove a chip to drop a taste.</p>
-                <div id="host-preferences" class="preference-grid"></div>
-              </section>
+          <section class="panel quick-party" aria-labelledby="quick-heading">
+            <div class="section-heading">
+              <h2 id="quick-heading">Guests</h2>
+              <button id="generate-guests-button" class="button button-secondary" type="button" disabled>Generate guests</button>
+            </div>
+            <p id="quick-status" class="field-help" role="status" aria-atomic="true" tabindex="-1"></p>
+            <ul id="quick-guests" aria-label="Fictional guest roster"></ul>
+          </section>
 
-              <section class="editor-section" aria-labelledby="policy-heading">
-                <h3 id="policy-heading">Selection policy</h3>
+          <details id="mix-tools" class="drawer">
+            <summary>Mix settings and tastes</summary>
+            <form id="scenario-form" method="post" action="/" autocomplete="off" novalidate>
+              <fieldset id="simulation-fields" disabled>
+                <legend class="visually-hidden">Party settings</legend>
                 <div class="policy-grid">
                   <div class="field">
                     <label for="policy">Crowd policy</label>
-                    <select id="policy" aria-describedby="policy-help">
+                    <select id="policy">
                       <option value="democracy" selected>Democracy</option>
                       <option value="diplomacy">Diplomacy</option>
                     </select>
                   </div>
                   <div class="field">
                     <label for="host-influence">Host influence: <output id="host-influence-value" for="host-influence">20%</output></label>
-                    <input id="host-influence" type="range" min="0" max="100" step="1" value="20" aria-describedby="host-influence-help">
-                    <p id="host-influence-help" class="field-help">Blend weight, not a share of songs. Empty host tastes mean effective 0%; host tastes with no active crowd mean 100%.</p>
+                    <input id="host-influence" type="range" min="0" max="100" step="1" value="20">
                   </div>
                   <div class="field">
                     <label for="variety">Variety: <output id="variety-value" for="variety">50%</output></label>
-                    <input id="variety" type="range" min="0" max="100" step="1" value="50" aria-describedby="variety-help">
-                    <p id="variety-help" class="field-help">Penalizes recently selected tracks/artists; it is not a repeat ban. These defaults are prototype tuning, not promises.</p>
+                    <input id="variety" type="range" min="0" max="100" step="1" value="50">
                   </div>
                 </div>
-                <details class="explanation">
-                  <summary id="policy-help">What the scores mean</summary>
-                  <p><strong>Democracy:</strong> a per-person weighted mean across groups with tastes. Each selected dimension (artist or genre) is a binary match, then those dimensions are averaged. Longer preference lists do not multiply votes.</p>
-                  <p><strong>Diplomacy:</strong> group weight is count / (0.1 + mean match over the last 10 simulated selections), including hypothetical picks within the preview. Current tastes are compared with past picks regardless of when a group joined. This is a heuristic, not a fairness or attendance-aware satisfaction guarantee.</p>
-                  <p><strong>Total score:</strong> crowd × (1 − effective host weight) + host × effective host weight − variety penalty. Crowd, host and penalty use 0–1 units; the total can be negative. Matched attendees counts people with any artist/genre match, not a satisfaction percentage.</p>
-                  <p><strong>Variety:</strong> within the last 10 selections, a repeated track contributes 1 and a repeated artist 0.35, capped at 1, then multiplied by the variety setting. The preview has up to 10 unique tracks; ties keep source order. Only its first pick is committed by Simulate next track.</p>
+                <p class="field-help">Democracy counts people. Diplomacy gives extra weight to tastes heard less recently. Host influence needs host tastes. Variety discourages repeats.</p>
+                <details id="taste-tools" class="explanation">
+                  <summary>Manual groups and host tastes</summary>
+                  <section class="editor-section" aria-labelledby="groups-heading">
+                    <div class="section-heading">
+                      <h3 id="groups-heading">Manual groups</h3>
+                      <p id="draft-attendees" class="field-help"></p>
+                    </div>
+                    <p id="scenario-help" class="field-help">Up to 12 groups, 1–500 people each, 2,000 total. Each guest present uses one slot.</p>
+                    <p id="empty-groups" class="field-help">No manual groups.</p>
+                    <div id="groups" class="groups"></div>
+                    <button id="add-group-button" class="button button-secondary" type="button" disabled>Add group</button>
+                  </section>
+                  <section class="editor-section" aria-labelledby="host-heading">
+                    <h3 id="host-heading">Host tastes</h3>
+                    <p id="preferences-help" class="field-help">Add one artist or genre at a time, up to 16 per list. Commas stay part of a value. Matching ignores case.</p>
+                    <div id="host-preferences" class="preference-grid"></div>
+                  </section>
                 </details>
-              </section>
-
-              <div class="apply-actions">
-                <p id="draft-status" class="draft-status" role="status" aria-live="polite" aria-atomic="true">Load a catalog to edit a scenario.</p>
-                <button id="apply-simulation-button" class="button button-primary" type="submit" aria-describedby="draft-status" disabled>Apply changes</button>
-                <p class="field-help">Applying keeps simulated history. Restart simulation clears history only, keeping the applied scenario for policy comparisons. Scenario edits are not saved to disk; a separately prepared output playlist does persist in foobar2000.</p>
-              </div>
-            </fieldset>
-          </form>
-
+                <div class="apply-actions">
+                  <p id="draft-status" class="draft-status" role="status" aria-atomic="true"></p>
+                  <button id="apply-simulation-button" class="button button-primary" type="submit" disabled>Apply changes</button>
+                </div>
+              </fieldset>
+            </form>
+          </details>
           <datalist id="catalog-artists"></datalist>
           <datalist id="catalog-genres"></datalist>
 
-          <section class="simulation-results" aria-labelledby="results-heading">
-            <div class="section-heading">
-              <h3 id="results-heading">Applied scenario results</h3>
-              <span class="badge">Simulation only · no audio</span>
-            </div>
-            <p id="simulation-status" role="status" aria-live="polite" aria-atomic="true" tabindex="-1">Load a catalog to preview selections. Nothing will play.</p>
-            <dl id="simulation-facts" class="simulator-facts" hidden></dl>
-            <div id="simulation-notice-panel" class="notice notice-warning" hidden>
-              <h4 class="notice-title">Matching &amp; policy notes</h4>
-              <ul id="simulation-notices"></ul>
-            </div>
-            <div class="actions simulation-actions">
-              <button id="next-track-button" class="button button-primary" type="button" aria-describedby="simulation-status preview-help" disabled>Simulate next track</button>
-              <button id="reset-simulation-button" class="button button-secondary" type="button" aria-describedby="restart-help" disabled>Restart simulation</button>
-            </div>
-            <p id="restart-help" class="field-help">Restart resets simulated history only. Apply or resolve any draft changes first. Simulate next track is not a real Next button: neither button starts or skips audio. Both revoke a prepared Start permission; they do not change a static list already playing.</p>
-
-            <div class="results-grid">
-              <section aria-labelledby="queue-heading">
-                <h3 id="queue-heading">Next picks — preview</h3>
-                <p id="preview-help" class="field-help">This is not foobar2000’s queue. Each step adds only the first preview track to memory history, then recomputes all next picks.</p>
-                <p id="queue-empty" class="empty-state">No preview loaded.</p>
-                <ol id="queue-list" class="track-list" aria-labelledby="queue-heading"></ol>
-              </section>
-              <section aria-labelledby="history-heading">
-                <h3 id="history-heading">Simulated history</h3>
-                <p class="field-help">Oldest → newest, last 50 simulated selections only. Preview picks are not history until you advance. Actual playback is never added to this history.</p>
-                <p id="history-empty" class="empty-state">No simulated selections yet.</p>
-                <ol id="history-list" class="track-list history-list" aria-labelledby="history-heading" tabindex="0" hidden></ol>
-              </section>
-            </div>
-          </section>
+          <details id="preview-tools" class="drawer">
+            <summary>Simulation · not the play queue</summary>
+            <section class="simulation-results" aria-label="Simulated results">
+              <p id="quick-preview" class="draft-status" hidden></p>
+              <p id="simulation-status" role="status" aria-atomic="true" tabindex="-1"></p>
+              <dl id="simulation-facts" class="simulator-facts" hidden></dl>
+              <div id="simulation-notice-panel" class="notice notice-warning" hidden>
+                <ul id="simulation-notices"></ul>
+              </div>
+              <div class="actions simulation-actions">
+                <button id="next-track-button" class="button button-primary" type="button" disabled>Simulate next track</button>
+                <button id="reset-simulation-button" class="button button-secondary" type="button" disabled>Restart simulation</button>
+              </div>
+              <p class="field-help">These controls only change simulated history. They revoke a fixed preparation, but never start, skip or add music in foobar2000.</p>
+              <div class="results-grid">
+                <section aria-labelledby="queue-heading">
+                  <h3 id="queue-heading">Hypothetical picks</h3>
+                  <p id="queue-empty" class="empty-state">No preview loaded.</p>
+                  <ol id="queue-list" class="track-list"></ol>
+                </section>
+                <section aria-labelledby="history-heading">
+                  <h3 id="history-heading">Simulated history</h3>
+                  <p id="history-empty" class="empty-state">No simulated selections yet.</p>
+                  <ol id="history-list" class="track-list history-list" tabindex="0" hidden></ol>
+                </section>
+              </div>
+            </section>
+          </details>
         </section>
 
-        <section id="playback-panel" class="panel playback-panel" data-state="none" aria-labelledby="playback-heading">
-          <header class="panel-heading">
-            <span class="step-index" aria-hidden="true">04</span>
-            <div>
-              <h2 id="playback-heading">Optional real playback — prepare, review, start</h2>
-              <p>A fixed output playlist, not ongoing crowd-adaptive playback.</p>
-            </div>
-          </header>
-
-          <p id="playback-help" class="field-help">Prepare creates a new dedicated playlist in foobar2000 without starting audio. It scores eligible tracks using the applied preferences and simulated history, skips missing/shared path identities and copies at most 10 picks. The app does not modify the source or other existing playlists. Preparation has a two-minute service budget plus a bounded in-flight request; the browser waits up to three minutes. No request is automatically retried.</p>
-          <p class="field-help">Keep source/output playlists and player controls unchanged during preparation and Start. Verification reduces risk but cannot prevent every concurrent-edit race: Beefweb has no atomic compare-and-copy/play operation.</p>
-          <p id="playback-draft-status" class="draft-status" role="status" aria-live="polite" aria-atomic="true">Load a catalog and apply a scenario before preparing output.</p>
+        <details id="playback-panel" class="drawer playback-panel" data-state="none" hidden>
+          <summary>Play a fixed list instead</summary>
+          <p class="field-help">Prepare copies up to ten eligible picks into a new playlist without starting audio. It uses simulated history, not Live Party. The list won't refill.</p>
+          <p id="playback-draft-status" class="draft-status" role="status"></p>
           <div class="actions playback-actions">
-            <button id="prepare-playback-button" class="button button-secondary" type="button" aria-describedby="playback-help playback-draft-status" disabled>Prepare playback playlist</button>
-            <button id="check-playback-button" class="button button-secondary" type="button" aria-describedby="playback-recovery-help" disabled>Check preparation status</button>
+            <button id="prepare-playback-button" class="button button-secondary" type="button" disabled>Prepare playback playlist</button>
+            <button id="check-playback-button" class="button button-secondary" type="button" disabled>Check preparation status</button>
             <button id="release-playback-button" class="button button-secondary" type="button" aria-describedby="playback-release-help" disabled>Release playback control</button>
           </div>
-          <p id="playback-status" role="status" aria-live="polite" aria-atomic="true" tabindex="-1">No output prepared. Nothing starts automatically.</p>
-          <p id="playback-recovery-help" class="field-help">After a lost response, Prepare and Start are blocked until you check status. Check reads only this session’s server snapshot, without contacting foobar2000. It may confirm a preparation or a Start that already happened, but never starts or retries anything. There is no background polling.</p>
-          <p id="playback-release-help" class="notice notice-warning">Release remains available during preparation or Start. It stops further commands, but an in-flight request may complete. Release, disconnect and expiry do not stop audio or delete output: the created playlist persists in foobar2000. Stop audio yourself in the player when needed.</p>
-
+          <p id="playback-status" role="status" aria-atomic="true" tabindex="-1"></p>
+          <p id="playback-recovery-help" class="field-help">After a lost response, check the server snapshot and inspect foobar2000. Don't repeat a command blindly.</p>
+          <p id="playback-release-help" class="field-help">Release prevents future commands. It won't undo a pending write, stop audio or delete the playlist.</p>
           <section class="prepared-output" aria-labelledby="playback-list-heading">
-            <h3 id="playback-list-heading">Actual prepared output — review before Start</h3>
-            <p id="playback-playlist" class="field-help">No dedicated output playlist confirmed in this tab.</p>
-            <p id="playback-review-help" class="field-help">After successful preparation, review this list; it may differ from the simulation preview. During an incomplete or uncertain operation, listed tracks may be the attempted plan rather than confirmed output—inspect foobar2000. This is a fixed list: no automatic refill or group adaptation during real playback. Later draft edits do not change audio already playing.</p>
+            <h3 id="playback-list-heading">Review the prepared output</h3>
+            <p id="playback-playlist" class="field-help"></p>
+            <p id="playback-review-help" class="field-help">Check the actual list. Incomplete or unconfirmed copies may show only the plan.</p>
             <p id="playback-empty" class="empty-state">No prepared tracks confirmed.</p>
-            <ol id="playback-list" class="track-list" aria-labelledby="playback-list-heading" aria-describedby="playback-review-help"></ol>
+            <ol id="playback-list" class="track-list"></ol>
           </section>
-
-          <div class="notice notice-warning playback-start-guard" id="playback-start-help">
-            <p class="notice-title">Before Start, stop foobar2000 yourself.</p>
-            <p>The player must be stopped, not playing or paused. Empty the explicit playback queue, choose Default playback order and turn Stop after current off yourself. The server rechecks these guards and permissions; unknown permissions are refused. This console never stops audio or changes these settings for you.</p>
-          </div>
+          <p id="playback-start-help" class="field-help">Stop foobar2000, empty the explicit queue, choose Default order and turn off Stop after current. Allow playlist changes. Don't edit either playlist: verification and playback aren't atomic.</p>
           <label class="playback-confirm" for="playback-confirm">
             <input id="playback-confirm" type="checkbox" autocomplete="off" aria-describedby="playback-start-help playback-review-help" disabled>
             <span>I reviewed this prepared list; start real audio</span>
           </label>
-          <div class="actions">
-            <button id="start-playback-button" class="button button-primary" type="button" aria-describedby="playback-start-help playback-once-help" disabled>Start playback</button>
-            <p id="playback-once-help" class="action-note">Start is a separate, one-time action after preparation and review. To start again, Release and prepare a new list. A status check never restores your confirmation checkbox.</p>
-          </div>
-        </section>
-
-        <aside class="session-note" aria-labelledby="session-note-heading">
-          <h2 id="session-note-heading">One tab. One temporary connection.</h2>
-          <p>The session token stays in this tab’s memory only. Reloading requires reconnecting. Reloading or closing the tab does not confirm deletion of the server session; an abandoned session expires after 30 minutes of inactivity. Disconnect first when you can. Created output playlists persist in foobar2000, and audio is not stopped by losing or ending this session.</p>
-        </aside>
+          <button id="start-playback-button" class="button button-primary" type="button" disabled>Start playback</button>
+        </details>
       </main>
-
-      <footer class="footer">
-        <span>Simulated crowd. Preview by default; real playback is opt-in.</span>
-        <span>No guest tracking, automatic refill or background polling.</span>
-      </footer>
     </div>
   </body>
 </html>

@@ -200,8 +200,12 @@ function readPlaybackState(payload) {
       || !player.playbackModes.every((name, index) => name === order.enumNames[index])))) {
     invalidResponse();
   }
+  // foobar2000 reports playback and location separately. Beefweb 0.10's
+  // queryActiveItem returns this exact sentinel while location is unavailable.
+  const locating = playbackState === 'playing' && isRecord(activeItem)
+    && activeItem.playlistId === '' && activeItem.playlistIndex === -1 && activeItem.index === -1;
   let projectedItem = null;
-  if (playbackState !== 'stopped') {
+  if (playbackState !== 'stopped' && !locating) {
     if (!isRecord(activeItem) || !validPlaylistId(activeItem.playlistId)
       || !validItemIndex(activeItem.index)) {
       invalidResponse();

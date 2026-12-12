@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { BeefwebError } from './beefweb.js';
 import { trackFingerprint } from './catalog.js';
 
@@ -16,6 +17,7 @@ const ERRORS = Object.freeze({
   PLAYBACK_CANCELLED: [409, 'Playback control was released or expired. An already-sent request may still complete.'],
   PLAYBACK_TIMEOUT: [504, 'Playback preparation exceeded its time limit. Inspect foobar2000; no write was retried or rolled back.'],
   PLAYBACK_UNCONFIRMED: [409, 'The requested playback start could not be confirmed. Inspect foobar2000; Start will not be retried.'],
+  PLAYBACK_NO_LOCATION: [409, 'Beefweb reports playback but cannot identify the playing playlist and track.'],
   PLAYBACK_ERROR: [502, 'The playback operation could not be completed safely. Inspect foobar2000 before preparing again.'],
 });
 
@@ -28,6 +30,21 @@ export class PlaybackError extends Error {
     this.status = status;
     this.code = safeCode;
   }
+}
+
+// A successful Play can precede the first usable location. Only wait on
+// known transitional states. Every read must still pass the caller's lease
+// and deadline checks; never repeat a write or swallow a failed request.
+export async function observePlayback(read, { afterStart = false } = {}) {
+  let state = await read();
+  for (const ms of [100, 250, 500, 1000]) {
+    if (state.playbackState === 'playing' && state.activeItem === null) afterStart = false;
+    else if (!afterStart || state.playbackState !== 'stopped') break;
+    await delay(ms);
+    state = await read();
+  }
+  if (state.playbackState === 'playing' && state.activeItem === null) throw new PlaybackError('PLAYBACK_NO_LOCATION');
+  return state;
 }
 
 function publicTrack({ id, artist, title, genre, durationSeconds }) {
@@ -112,6 +129,7 @@ export function createPlaybackController(client, {
   async function writableOutput() {
     const state = await call(() => client.getPlaybackState());
     if (!state.canChangePlaylists) throw new PlaybackError('PLAYBACK_PERMISSION');
+    if (state.playbackState !== 'stopped' && !state.activeItem) throw new PlaybackError('PLAYBACK_NO_LOCATION');
     if (state.activeItem?.playlistId === playlist.id) throw new PlaybackError('PLAYBACK_OUTPUT_CHANGED');
   }
 
@@ -137,6 +155,7 @@ export function createPlaybackController(client, {
         }
         const state = await call(() => client.getPlaybackState());
         if (!state.canChangePlaylists) throw new PlaybackError('PLAYBACK_PERMISSION');
+        if (state.playbackState !== 'stopped' && !state.activeItem) throw new PlaybackError('PLAYBACK_NO_LOCATION');
         const before = await call(() => client.getPlaylists());
         const source = before.find((entry) => entry.id === catalog.source.id);
         if (!source || source.itemCount !== catalog.source.itemCount) throw new PlaybackError('PLAYBACK_SOURCE_CHANGED');
@@ -178,7 +197,7 @@ export function createPlaybackController(client, {
         if (state.playbackState !== 'stopped') throw new PlaybackError('PLAYBACK_NOT_STOPPED');
         await call(() => client.startPlaylist(playlist.id), true);
         await verifyOutput(references);
-        const playing = await call(() => client.getPlaybackState());
+        const playing = await observePlayback(() => call(() => client.getPlaybackState()), { afterStart: true });
         if (playing.playbackState !== 'playing' || playing.activeItem?.playlistId !== playlist.id || playing.activeItem.index !== 0) {
           throw new PlaybackError('PLAYBACK_UNCONFIRMED');
         }

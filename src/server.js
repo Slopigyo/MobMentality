@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { BeefwebError, createBeefwebClient } from './beefweb.js';
 import { CatalogError, createCatalogLoad } from './catalog.js';
 import { PlaybackError, createPlaybackController } from './playback.js';
+import { createLiveParty } from './live-party.js';
 import { generateGuests } from './quick-party.js';
 import { SimulationError, buildSimulation } from './simulator.js';
 
@@ -81,8 +82,15 @@ function readJson(request, limit = BODY_LIMIT) {
   });
 }
 
+function scheduleLiveCheck(callback) {
+  const timer = setTimeout(callback, 3000);
+  timer.unref();
+  return () => clearTimeout(timer);
+}
+
 export async function createApp({
   createClient = createBeefwebClient,
+  scheduleLive = scheduleLiveCheck,
   sessionTtlMs = IDLE_TIMEOUT_MS,
   maxSessions = 16,
   now = Date.now,
@@ -99,9 +107,60 @@ export async function createApp({
   // One controller across the local service also prevents competing hostname aliases/tabs.
   let playbackOwner = null;
 
+  function requireFreePlayer(session) {
+    if (playbackOwner && playbackOwner !== session) {
+      throw new AppError(409, 'PLAYBACK_OWNED', 'Another tab holds playback control. Release it there or wait for its session to end.');
+    }
+    if (playbackOwner) {
+      throw new AppError(409, 'PLAYBACK_RELEASE_REQUIRED', 'Release the existing playback mode and wait for any pending command to finish first.');
+    }
+  }
+
+  function dropIdleLease(session) {
+    // A simulation update releases only fixed playback. Neither mode can acquire the
+    // player while a released Start or background copy is still settling.
+    if (playbackOwner !== session || session.busy || session.live?.busy) return;
+    if (session.playback && session.playback.snapshot().status !== 'released') return;
+    if (session.live && !['released', 'yielded'].includes(session.live.snapshot().status)) return;
+    playbackOwner = null;
+  }
+
   function releasePlayback(session) {
     session.playback?.release();
-    if (playbackOwner === session && !session.busy) playbackOwner = null;
+    dropIdleLease(session);
+  }
+
+  function releaseLive(session) {
+    session.cancelLiveCheck?.();
+    session.cancelLiveCheck = null;
+    session.live?.release();
+    dropIdleLease(session);
+  }
+
+  function liveSnapshot(session) {
+    return session.live?.snapshot() ?? {
+      status: 'none', message: 'Live Party has not started.', playlist: null, current: null, next: null, playedCount: 0,
+    };
+  }
+
+  function scheduleNextCheck(token, session, live) {
+    if (session.live !== live || live.snapshot().status !== 'running' || playbackOwner !== session) return;
+    session.cancelLiveCheck = scheduleLive(async () => {
+      if (session.live !== live || sessions.get(token) !== session || playbackOwner !== session) return;
+      session.cancelLiveCheck = null;
+      // Unlike an authenticated status request, a timer must never prolong a session.
+      if (session.expiresAt <= now()) return forget(token);
+      try {
+        await live.tick();
+      } catch (error) {
+        // The controller has already recorded a sanitized terminal snapshot. No retries.
+        if (error instanceof BeefwebError && error.code === 'BEEFWEB_AUTHENTICATION_FAILED') forget(token);
+        return;
+      } finally {
+        dropIdleLease(session);
+      }
+      scheduleNextCheck(token, session, live);
+    });
   }
 
   function playbackSnapshot(session) {
@@ -117,6 +176,7 @@ export async function createApp({
     session.catalogId = null;
     session.catalog = null;
     session.simulation = null;
+    releaseLive(session);
     releasePlayback(session);
     return invalidated;
   }
@@ -196,7 +256,7 @@ export async function createApp({
       throw error;
     } finally {
       session.busy = false;
-      if (playbackOwner === session && session.playback?.snapshot().status === 'released') playbackOwner = null;
+      dropIdleLease(session);
     }
   }
 
@@ -243,7 +303,8 @@ export async function createApp({
       const sessionToken = randomBytes(32).toString('hex');
       sessions.set(sessionToken, {
         client, playlists, selectedPlaylist: null, catalog: null, simulation: null,
-        catalogLoad: null, catalogId: null, playback: null, busy: false, expiresAt: now() + sessionTtlMs,
+        catalogLoad: null, catalogId: null, playback: null, live: null, cancelLiveCheck: null,
+        busy: false, expiresAt: now() + sessionTtlMs,
       });
       connected = true;
       sendJson(response, 200, {
@@ -262,6 +323,7 @@ export async function createApp({
   }
 
   const server = http.createServer(async (request, response) => {
+    let startingLive;
     for (const [name, value] of Object.entries(SECURITY_HEADERS)) response.setHeader(name, value);
     try {
       sweep();
@@ -363,6 +425,32 @@ export async function createApp({
           session.simulation = simulation;
           return { simulation };
         }));
+      } else if (route === '/api/live' && request.method === 'GET') {
+        sendJson(response, 200, { live: liveSnapshot(sessionFor(request).session) });
+      } else if (route === '/api/live/release' && request.method === 'POST') {
+        await readJson(request);
+        const { session } = sessionFor(request);
+        releaseLive(session);
+        sendJson(response, 200, { live: liveSnapshot(session) });
+      } else if (route === '/api/live/start' && request.method === 'POST') {
+        const { confirm } = await readJson(request);
+        if (confirm !== true) throw new AppError(400, 'PLAYBACK_CONFIRMATION_REQUIRED', 'Choose Start Live Party to explicitly start real audio.');
+        sendJson(response, 200, await withSession(request, async (session) => {
+          const catalog = requireCatalog(session);
+          requireFreePlayer(session);
+          const token = request.headers['x-mobmentality-session'];
+          const live = createLiveParty(session.client, catalog, {
+            getScenario: () => session.simulation.scenario,
+            isActive: () => sessions.get(token) === session && session.live === live
+              && playbackOwner === session && session.expiresAt > now(),
+          });
+          session.live = live;
+          startingLive = live;
+          playbackOwner = session;
+          const started = await live.start();
+          scheduleNextCheck(token, session, live);
+          return { live: started };
+        }));
       } else if (route === '/api/playback' && request.method === 'GET') {
         const { session } = sessionFor(request);
         sendJson(response, 200, { playback: playbackSnapshot(session) });
@@ -378,12 +466,7 @@ export async function createApp({
         await readJson(request);
         sendJson(response, 200, await withSession(request, async (session) => {
           const catalog = requireCatalog(session);
-          if (playbackOwner && playbackOwner !== session) {
-            throw new AppError(409, 'PLAYBACK_OWNED', 'Another tab holds playback control. Release it there or wait for its session to end.');
-          }
-          if (session.playback && !['none', 'released'].includes(session.playback.snapshot().status)) {
-            throw new PlaybackError('PLAYBACK_RELEASE_REQUIRED');
-          }
+          requireFreePlayer(session);
           const eligible = catalog.tracks.filter((track) => catalog.references.get(track.id)?.playable);
           if (eligible.length === 0) throw new PlaybackError('PLAYBACK_NO_TRACKS');
           const plan = buildSimulation(eligible, session.simulation.scenario, session.simulation.history.map((track) => track.id));
@@ -412,7 +495,12 @@ export async function createApp({
       const safe = error instanceof AppError || error instanceof BeefwebError
         || error instanceof CatalogError || error instanceof SimulationError || error instanceof PlaybackError
         ? error : new AppError(500, 'INTERNAL_ERROR', 'The local service could not complete the request.');
-      sendJson(response, safe.status, { error: { code: safe.code, message: safe.message } });
+      const result = { error: { code: safe.code, message: safe.message } };
+      // Return the controller's terminal outcome with this Start failure. A
+      // lost browser response is different: it still requires a status check.
+      const snapshot = startingLive?.snapshot();
+      if (safe.status !== 401 && ['yielded', 'uncertain'].includes(snapshot?.status)) result.live = snapshot;
+      sendJson(response, safe.status, result);
     }
   });
   server.requestTimeout = 10_000;
@@ -444,7 +532,7 @@ async function main() {
     server.listen(port, '127.0.0.1', resolve);
   });
   console.log(`MobMentality host console: http://127.0.0.1:${port}`);
-  console.log('Preview by default; playback requires explicit Prepare and Start. Credentials stay in memory. Press Ctrl+C to stop.');
+  console.log('Preview by default. Start Live Party or confirm a prepared list to play audio. Credentials stay in memory. Press Ctrl+C to exit.');
   const stop = () => { server.close(); server.closeAllConnections(); };
   process.once('SIGINT', stop);
   process.once('SIGTERM', stop);

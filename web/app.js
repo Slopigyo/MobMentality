@@ -14,6 +14,9 @@ const ui = Object.fromEntries(
     "simulation-notices", "queue-list", "queue-empty", "history-list", "history-empty",
     "next-track-button", "reset-simulation-button", "cancel-catalog-button", "catalog-progress",
     "generate-guests-button", "quick-status", "quick-guests", "quick-preview",
+    "source-panel", "source-heading", "change-source", "source-picker", "mix-tools", "taste-tools", "preview-tools",
+    "load-all-button", "live-panel", "live-info", "live-release-help", "live-badge", "live-start", "live-release", "live-check",
+    "live-status", "live-tracks", "live-current", "live-next", "live-output",
     "catalog-choices-note", "playback-panel", "playback-status", "playback-list", "playback-empty",
     "playback-playlist", "playback-draft-status", "prepare-playback-button", "start-playback-button",
     "release-playback-button", "check-playback-button", "playback-confirm",
@@ -25,6 +28,7 @@ const state = {
   sessionToken: null,
   playlists: [],
   selectedPlaylist: null,
+  sourceOpen: false,
   operation: null,
   selectionUncertain: false,
   disconnectUnconfirmed: false,
@@ -35,9 +39,16 @@ const state = {
   simulation: null,
   draft: null,
   draftDirty: false,
+  manualDraftDirty: false,
   simulationUncertain: false,
   simulationMessage: "",
   guests: [],
+  live: null,
+  liveUncertain: false,
+  liveRevision: 0,
+  liveTimer: null,
+  liveReading: false,
+  liveReleasePending: null,
   playback: null,
   playbackUncertain: false,
   playbackRevoked: false,
@@ -55,6 +66,7 @@ const maxCatalogEntries = 100_000;
 const controlCharacters = /[\u0000-\u001f\u007f-\u009f]/u;
 const simulationOperations = new Set(["apply", "next", "reset", "attendance"]);
 const playbackOperations = new Set(["prepare", "start", "check-playback", "release-playback"]);
+const liveOperations = new Set(["start-live", "check-live", "release-live"]);
 let groupCounter = 0;
 
 class ApiError extends Error {
@@ -85,7 +97,7 @@ async function request(path, { method = "GET", body, authenticated = true } = {}
 
   const controller = new AbortController();
   // Preparation/start may finish a bounded sequence of up to ten reads/copies.
-  const timeoutMs = ["/api/playback/prepare", "/api/playback/start"].includes(path)
+  const timeoutMs = ["/api/playback/prepare", "/api/playback/start", "/api/live/start"].includes(path)
     ? playbackRequestTimeoutMs : requestTimeoutMs;
   const timer = window.setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -122,13 +134,15 @@ async function request(path, { method = "GET", body, authenticated = true } = {}
     }
     if (!response.ok) {
       const error = isRecord(data?.error) ? data.error : {};
-      throw new ApiError(
+      const failure = new ApiError(
         typeof error.code === "string" ? error.code : "HTTP_ERROR",
         typeof error.message === "string" && error.message.trim()
           ? error.message
           : `The local service returned HTTP ${response.status}.`,
         response.status,
       );
+      if (path === "/api/live/start" && response.status !== 401 && data?.live) failure.live = readLive(data.live);
+      throw failure;
     }
     if (!isRecord(data)) throw invalidResponse();
     return data;
@@ -288,6 +302,21 @@ function readTrack(value) {
   return { id: value.id, artist: value.artist, title: value.title, genre: value.genre, durationSeconds: value.durationSeconds };
 }
 
+function readLive(value) {
+  if (!isRecord(value) || !["none", "starting", "running", "yielded", "uncertain", "released"].includes(value.status)
+    || !validText(value.message, 4096) || !boundedInteger(value.playedCount, 0, 10_000)) throw invalidResponse();
+  const playlist = value.playlist === null ? null : readPlaylist(value.playlist);
+  const current = value.current === null ? null : readTrack(value.current);
+  const next = value.next === null ? null : readTrack(value.next);
+  const { status, message, playedCount } = value;
+  if ((playlist && (!validText(playlist.id, 256) || !validText(playlist.title, 4096)
+      || !boundedInteger(playlist.itemCount, playedCount, 10_000)))
+    || (!playlist && playedCount) || (status === "none" && playlist)
+    || (status === "running" ? !current || !playedCount || playlist.itemCount !== playedCount + Number(Boolean(next))
+      : current || next)) throw invalidResponse();
+  return { status, message, playlist, current, next, playedCount };
+}
+
 function readSimulation(value) {
   if (!isRecord(value)) throw invalidResponse();
   const scenario = readScenario(value.scenario);
@@ -326,6 +355,11 @@ function candidatePlaylist() {
   return state.playlists.find((playlist) => String(playlist.id) === ui["playlist-select"].value);
 }
 
+function allMusicPlaylist() {
+  const matches = state.playlists.filter((list) => list.itemCount > 0 && list.title.toLowerCase() === "all music");
+  return matches.length === 1 ? matches[0] : null;
+}
+
 function clearCredentialFields() {
   ui.username.value = "";
   ui.password.value = "";
@@ -340,13 +374,22 @@ function updateControls() {
   const connected = state.sessionToken !== null;
   const busy = state.operation !== null;
   const candidate = candidatePlaylist();
-  const sourceLocked = busy || !connected || state.disconnectUnconfirmed;
+  const sourceLocked = busy || !connected || state.disconnectUnconfirmed || liveControlsPlayer();
 
   ui["connection-form"].hidden = connected;
   ui["connection-details"].hidden = !connected;
   ui["connection-fields"].disabled = busy || connected;
   ui["connect-button"].disabled = busy || connected;
   ui["disconnect-button"].disabled = busy || !connected;
+  const loading = state.operation === "catalog";
+  ui["source-panel"].hidden = !connected || state.disconnectUnconfirmed;
+  ui["source-panel"].classList.toggle("loaded", Boolean(state.catalog));
+  ui["source-heading"].hidden = Boolean(state.catalog) || loading;
+  ui["source-picker"].hidden = loading || Boolean(state.catalog && (!state.sourceOpen || liveControlsPlayer()));
+  ui["change-source"].hidden = !state.catalog || liveControlsPlayer() || loading;
+  ui["change-source"].disabled = sourceLocked;
+  ui["change-source"].setAttribute("aria-expanded", String(state.sourceOpen));
+  setText(ui["change-source"], state.sourceOpen ? "Done" : "Change source");
   ui["source-fields"].disabled = sourceLocked;
   ui["playlist-select"].disabled = sourceLocked || state.playlists.length === 0;
   ui["select-source-button"].disabled = sourceLocked
@@ -354,11 +397,18 @@ function updateControls() {
     || !candidate
     || candidate.itemCount === 0
     || (state.selectedPlaylist !== null && String(candidate.id) === String(state.selectedPlaylist.id));
+  ui["load-all-button"].hidden = Boolean(state.catalog) || !candidate || candidate !== allMusicPlaylist();
+  ui["load-all-button"].disabled = sourceLocked || state.selectionUncertain || ui["load-all-button"].hidden;
+  const selected = candidate && state.selectedPlaylist?.id === candidate.id;
+  ui["select-source-button"].hidden = !ui["load-all-button"].hidden || Boolean(selected);
+  ui["load-catalog-button"].hidden = !selected || !ui["load-all-button"].hidden;
+  ui["selected-summary"].hidden = !state.selectionUncertain && !state.selectedPlaylist && candidate !== undefined;
+  ui["catalog-status"].hidden = !loading && !state.catalog && !state.catalogMessage;
   ui["refresh-button"].disabled = sourceLocked;
   ui["clear-local-button"].disabled = busy || !connected;
   ui["disconnect-recovery"].hidden = !connected || !state.disconnectUnconfirmed;
 
-  ui["connect-button"].textContent = state.operation === "connect" ? "Testing connection…" : "Test connection";
+  ui["connect-button"].textContent = state.operation === "connect" ? "Connecting…" : "Connect";
   ui["select-source-button"].textContent = state.operation === "source" ? "Selecting source…" : "Select source";
   ui["refresh-button"].textContent = state.operation === "refresh" ? "Refreshing…" : "Refresh playlists";
   ui["disconnect-button"].textContent = state.operation === "disconnect" ? "Disconnecting…" : "Disconnect";
@@ -388,8 +438,7 @@ function renderPlaylists(preferredId = "") {
     fragment.append(option);
   }
   ui["playlist-select"].replaceChildren(fragment);
-  const allMusic = state.playlists.filter((playlist) => playlist.title.toLowerCase() === "all music");
-  const suggested = allMusic.length === 1 && allMusic[0].itemCount > 0 ? allMusic[0] : null;
+  const suggested = allMusicPlaylist();
   const preferred = state.playlists.find((playlist) => String(playlist.id) === String(preferredId) && playlist.itemCount > 0) ?? suggested;
   // A dropdown suggestion is not an app source selection or a catalog load.
   ui["playlist-select"].value = preferred ? String(preferred.id) : "";
@@ -408,15 +457,18 @@ function renderSource(prefix = "") {
   const selected = state.selectedPlaylist;
   ui["selected-summary"].dataset.state = selected ? "selected" : "empty";
   ui["source-status"].textContent = prefix + (selected
-    ? `Selected source: “${playlistTitle(selected)}” — ${entryCount(selected.itemCount)}. This choice is kept in app memory only.`
+    ? `Selected: “${playlistTitle(selected)}” · ${entryCount(selected.itemCount)}`
     : !state.sessionToken
       ? "No source selected. Connect to load your playlists."
       : state.playlists.some((playlist) => playlist.itemCount > 0)
-        ? "No source selected. Choose a playlist above, then use Select source."
+        ? "Choose a nonempty playlist."
         : "No usable source yet. A playlist needs at least one entry before you can select it.");
 }
 
 function resetLocalConnection() {
+  invalidateLiveRequests();
+  state.live = null;
+  state.liveUncertain = false;
   state.sessionToken = null;
   state.playlists = [];
   state.selectedPlaylist = null;
@@ -461,12 +513,16 @@ function handleFailure(cause, operation) {
   let message = errorDescription(error);
   const needsCatalog = ["SOURCE_CHANGED", "SOURCE_REQUIRED", "CATALOG_REQUIRED"].includes(error.code);
   if (["source", "refresh", "disconnect", "catalog"].includes(operation) || needsCatalog
-    || (error.code === "BEEFWEB_FORBIDDEN" && !playbackOperations.has(operation))) {
+    || (error.code === "BEEFWEB_FORBIDDEN" && !playbackOperations.has(operation) && !liveOperations.has(operation))) {
     clearSimulator("Catalog unavailable. Verify the source selection if needed, then load its catalog again. The previous scenario and simulated history have been cleared.");
   }
   if (error.code === "SESSION_EXPIRED" || error.code === "BEEFWEB_AUTHENTICATION_FAILED") {
     resetLocalConnection();
     connectionStatus("Not connected. Re-enter your connection details to continue.", "attention");
+  } else if (liveOperations.has(operation)) {
+    state.liveUncertain = true;
+    ui["live-info"].open = true;
+    connectionStatus("Live Party status unconfirmed.", "attention");
   } else if (playbackOperations.has(operation)) {
     state.playbackUncertain = true;
     state.playbackMessage = "Result unconfirmed. Use Check preparation status before deciding what to do next; nothing is retried or started automatically. Release stops further commands, not audio, and does not delete the output.";
@@ -524,7 +580,10 @@ async function runOperation(operation, task) {
     catalog: "Reading the selected source’s metadata; no playback commands…",
     guests: "Drawing fictional guests from the loaded catalog…",
     attendance: "Updating attendance and scoring the preview…",
-    apply: "Applying the draft in local simulation memory only…",
+    apply: "Applying preferences to future picks…",
+    "start-live": "Preparing two songs and starting real audio…",
+    "check-live": "Reading the local Live Party snapshot…",
+    "release-live": "Ending automatic picks without stopping audio…",
     next: "Simulating the first preview track; no audio…",
     reset: "Clearing simulated history only; keeping the applied scenario…",
     prepare: "Preparing a dedicated output playlist; no audio…",
@@ -546,6 +605,7 @@ async function runOperation(operation, task) {
   } finally {
     // Release is allowed alongside a long playback request; keep other forms locked until both settle.
     if (playbackOperations.has(operation)) await state.playbackReleasePending;
+    if (liveOperations.has(operation)) await state.liveReleasePending;
     state.operation = null;
     updateControls();
     focusTarget?.focus();
@@ -578,11 +638,13 @@ function updateSimulatorControls() {
   const busy = state.operation !== null;
   const locked = busy || !simulatorReady();
   const synchronized = !state.draftDirty && !state.simulationUncertain && state.simulation !== null;
-  ui["load-catalog-button"].disabled = busy || !state.sessionToken || !state.selectedPlaylist
+  ui["simulator-panel"].hidden = !state.catalog && !liveControlsPlayer();
+  ui["load-catalog-button"].disabled = busy || liveControlsPlayer() || !state.sessionToken || !state.selectedPlaylist
     || state.selectionUncertain || state.disconnectUnconfirmed;
   ui["load-catalog-button"].textContent = state.operation === "catalog" ? "Loading catalog…"
     : state.catalog ? "Reload catalog (clears scenario)" : "Load source catalog";
   const load = state.catalogLoad;
+  ui["cancel-catalog-button"].hidden = !load;
   ui["cancel-catalog-button"].disabled = state.operation !== "catalog" || !load || load.cancelRequested || load.stopping;
   ui["cancel-catalog-button"].textContent = load?.cancelRequested || load?.stopping ? "Cancelling…" : "Cancel load";
   ui["catalog-progress"].hidden = !load;
@@ -602,16 +664,17 @@ function updateSimulatorControls() {
     : state.simulationUncertain ? "uncertain" : state.draftDirty ? "draft" : "applied";
 
   setText(ui["catalog-status"], load
-    ? `${load.cancelRequested ? "Cancelling; waiting for any in-flight read to finish" : load.stopping ? "Stopping after a failed or unconfirmed response" : "Loading metadata"} — ${numberFormat.format(load.loadedEntries)} / ${numberFormat.format(load.totalEntries)} source entries. ${load.cancelRequested || load.stopping ? "No further pages will be requested." : "Pages of 100; other controls are locked. The old scenario and history are cleared."}`
+    ? `${load.cancelRequested ? "Cancelling" : load.stopping ? "Stopping" : "Loading music"} · ${numberFormat.format(load.loadedEntries)} / ${numberFormat.format(load.totalEntries)}`
     : state.catalog
-      ? `Loaded “${state.catalog.sourceTitle.trim() || "Untitled playlist"}” — ${numberFormat.format(state.catalog.trackCount)} catalog tracks in memory.`
+      ? `${state.catalog.sourceTitle.trim() || "Untitled playlist"} · ${numberFormat.format(state.catalog.trackCount)} tracks`
       : state.catalogMessage || (state.selectedPlaylist
         ? "Source selected. Load its catalog explicitly to begin; no metadata is loaded in the background."
         : "Select a source above, then explicitly load its metadata."));
   setText(ui["draft-status"], !state.catalog ? "Load a catalog to edit a scenario."
     : state.simulationUncertain ? "Draft kept. Apply changes to synchronize before simulation or playback preparation."
       : state.draftDirty ? "Unapplied draft — Apply changes before simulation or playback preparation/start."
-        : "Scenario applied. Edits remain a draft until you apply again.");
+        : liveRunning() ? "Live settings apply automatically. Use Apply changes for groups and tastes."
+          : "Scenario applied. Edits remain a draft until you apply again.");
 
   const progress = {
     catalog: "Loading a new catalog. The previous scenario and history are cleared; nothing will play.",
@@ -635,6 +698,7 @@ function updateSimulatorControls() {
   updateQuickParty(locked, synchronized);
   ui["host-influence-value"].value = `${state.draft?.settings.hostInfluence ?? 20}%`;
   ui["variety-value"].value = `${state.draft?.settings.variety ?? 50}%`;
+  updateLiveControls();
   updatePlaybackControls();
 }
 
@@ -657,15 +721,16 @@ function updateQuickParty(locked, synchronized) {
     setText(button, !sim ? "Unconfirmed" : inside ? "Leave" : "Join");
     button.setAttribute("aria-label", `${button.textContent}: ${guest.name}`);
   }
-  const count = `${here} of ${state.guests.length} guests here · ${numberFormat.format(sim?.attendeeCount ?? 0)} total attendees.`;
+  const count = `${here} of ${state.guests.length} here${sim?.attendeeCount > here ? ` · ${numberFormat.format(sim.attendeeCount)} total` : ""}`;
   setText(ui["quick-status"], !state.catalog ? "Load a catalog to generate guests."
     : state.simulationUncertain ? "Attendance is unconfirmed. Use Apply changes below to synchronize the retained draft."
-    : state.draftDirty ? "Apply your manual edits before moving guests. The preview still shows the applied crowd."
+    : state.draftDirty ? "Apply your draft in Mix settings before moving guests."
     : !tagged ? "No artist or genre tags in this catalog. Use manual groups or load a tagged source."
     : state.operation === "guests" ? "Generating a roster from catalog tags…"
     : state.operation === "attendance" ? "Updating the crowd…"
-    : !state.guests.length ? "Generate a roster, then choose who joins."
-    : `${count} ${full ? "Crowd limit reached; make room to join." : here ? "Everyone must leave before replacing this roster." : "Join a guest or replace the roster."}`);
+    : !state.guests.length ? "Optional · Add fictional guests to shape the mix."
+    : full ? `${count} · Crowd full` : count);
+  ui["generate-guests-button"].hidden = here > 0;
   const pick = sim?.queue[0];
   ui["quick-preview"].hidden = !pick || !state.guests.length;
   setText(ui["quick-preview"], pick && state.guests.length
@@ -676,11 +741,135 @@ function appliedScenarioReady() {
   return simulatorReady() && state.simulation !== null && !state.draftDirty && !state.simulationUncertain;
 }
 
+function liveRunning() {
+  return !state.liveUncertain && state.live?.status === "running";
+}
+
+function liveControlsPlayer() {
+  return state.liveUncertain || ["starting", "running", "uncertain"].includes(state.live?.status);
+}
+
+function updateLiveControls() {
+  const live = state.live;
+  const connected = Boolean(state.sessionToken && !state.disconnectUnconfirmed);
+  const starting = state.operation === "start-live" && !live && !state.liveUncertain;
+  const releasing = state.operation === "release-live" || Boolean(state.liveReleasePending);
+  const status = state.liveUncertain ? "uncertain" : starting ? "starting" : live?.status ?? "none";
+  const fixed = state.playbackUncertain || (!state.playbackRevoked && !["none", "released"].includes(state.playback?.status ?? "none"));
+  const blocked = !state.catalog ? "Load a catalog first."
+    : !state.catalog.playbackEligibleCount ? "No tracks have a unique, verifiable path. Choose another source."
+    : fixed ? "Release fixed playback control before starting Live Party."
+    : !appliedScenarioReady() ? "Apply your draft before starting Live Party." : "";
+  const controlling = starting || liveControlsPlayer();
+  ui["live-start"].hidden = controlling;
+  ui["live-release"].hidden = !controlling;
+  ui["live-release-help"].hidden = !controlling;
+  ui["live-check"].hidden = !controlling || starting;
+  ui["live-start"].disabled = !connected || Boolean(state.operation || blocked) || liveControlsPlayer();
+  ui["live-release"].disabled = !connected || releasing || (!starting && (!liveControlsPlayer() || Boolean(state.operation)));
+  ui["live-check"].disabled = !connected || Boolean(state.operation) || state.liveReading;
+  ui["live-panel"].dataset.state = status;
+  ui["live-panel"].setAttribute("aria-busy", String(liveOperations.has(state.operation)));
+  setText(ui["live-badge"], { none: blocked ? "Not started" : "Ready", starting: "Starting…", running: "Live",
+    uncertain: state.liveUncertain ? "Check status" : "Refills off", yielded: "Refills off", released: "Released" }[status]);
+  setText(ui["live-status"], releasing ? "Releasing Live Party… A request already sent may finish."
+    : state.liveUncertain ? "Audio or refills may still be active. Check live status or release control."
+    : starting ? "Preparing the first two songs…"
+    : status === "none" ? blocked || "Starts real audio in a new playlist. Stop foobar2000 first."
+    : live.message);
+  const label = (track) => track
+    ? `${displayTag(track.title, "Title not tagged")} — ${displayTag(track.artist, "Artist not tagged")}${track.durationSeconds ? ` · ${durationLabel(track.durationSeconds)}` : ""}` : "Choosing…";
+  ui["live-tracks"].hidden = !liveRunning();
+  setText(ui["live-current"], liveRunning() ? label(live.current) : "");
+  setText(ui["live-next"], liveRunning() ? label(live.next) : "");
+  ui["live-output"].hidden = !live?.playlist;
+  setText(ui["live-output"], live?.playlist
+    ? `${playlistTitle(live.playlist)} · ${entryCount(live.playlist.itemCount)} · ${numberFormat.format(live.playedCount)} starts verified` : "");
+}
+
+function invalidateLiveRequests() {
+  window.clearTimeout(state.liveTimer);
+  state.liveTimer = null;
+  state.liveReading = false;
+  return ++state.liveRevision;
+}
+
+async function liveRequest(operation, background = false) {
+  const revision = invalidateLiveRequests();
+  const starting = operation === "start-live";
+  const releasing = operation === "release-live";
+  if (starting) {
+    state.live = null;
+    state.sourceOpen = false;
+    ui["live-info"].open = false;
+    ui["preview-tools"].open = false;
+    ui["playback-panel"].open = false;
+  }
+  state.liveReading = background;
+  updateLiveControls();
+  try {
+    const data = starting ? await request("/api/live/start", { method: "POST", body: { confirm: true } })
+      : releasing ? await request("/api/live/release", { method: "POST", body: {} }) : await request("/api/live");
+    if (revision !== state.liveRevision) return;
+    const live = readLive(data.live);
+    if ((starting && live.status !== "running") || (releasing && live.status !== "released")) throw invalidResponse();
+    state.live = live;
+    state.liveUncertain = false;
+    if (!background || !liveRunning()) {
+      connectionStatus(`Connected. Live Party: ${live.status}.`, ["yielded", "uncertain"].includes(live.status) ? "attention" : "connected");
+    }
+    // Chain snapshot reads after completion. Only the service checks or refills the player.
+    if (liveRunning()) {
+      state.liveTimer = window.setTimeout(() => {
+        if (revision === state.liveRevision) void liveRequest("check-live", true);
+      }, 6000);
+    }
+    return ui["live-status"];
+  } catch (error) {
+    if (revision === state.liveRevision) {
+      if (starting && ["yielded", "uncertain"].includes(error.live?.status)) {
+        state.live = error.live;
+        state.liveUncertain = false;
+        connectionStatus("Live Party did not start normally.", "attention");
+        return ui["live-status"];
+      }
+      handleFailure(error, operation);
+      return ui["error-message"];
+    }
+  } finally {
+    if (revision === state.liveRevision) {
+      state.liveReading = false;
+      if (background && liveRunning()) updateLiveControls();
+      else updateControls();
+    }
+  }
+}
+
+ui["live-start"].addEventListener("click", () => {
+  if (!ui["live-start"].disabled) void runOperation("start-live", () => liveRequest("start-live"));
+});
+ui["live-check"].addEventListener("click", () => {
+  if (!ui["live-check"].disabled) void runOperation("check-live", () => liveRequest("check-live"));
+});
+ui["live-release"].addEventListener("click", () => {
+  if (ui["live-release"].disabled) return;
+  if (state.operation === "start-live") {
+    // Release supersedes the pending Start response, but both must settle before a new Start.
+    state.liveReleasePending = liveRequest("release-live").finally(() => {
+      state.liveReleasePending = null;
+      updateControls();
+    });
+    updateLiveControls();
+  } else void runOperation("release-live", () => liveRequest("release-live"));
+});
+
 function updatePlaybackControls() {
   const busy = state.operation !== null;
   const connected = Boolean(state.sessionToken && !state.disconnectUnconfirmed);
   const status = state.playback?.status ?? "none";
-  const ready = connected && !busy && appliedScenarioReady() && !state.playbackUncertain && status !== "uncertain";
+  ui["playback-panel"].hidden = !connected || liveControlsPlayer()
+    || (!state.catalog && !state.playbackUncertain && ["none", "released"].includes(status));
+  const ready = connected && !busy && !liveControlsPlayer() && appliedScenarioReady() && !state.playbackUncertain && status !== "uncertain";
   const canConfirm = ready && !state.playbackRevoked && status === "prepared";
   ui["prepare-playback-button"].disabled = !ready || !state.catalog.playbackEligibleCount
     || (!state.playbackRevoked && !["none", "released"].includes(status));
@@ -705,7 +894,8 @@ function updatePlaybackControls() {
     : pendingStatus ? `Playback request: ${pendingStatus}`
       : state.playbackRevoked ? `Start revoked (last reported: ${status})` : `Playback status: ${status}`;
   setText(ui["playback-status"], `${label}. ${state.playbackMessage || state.playback?.message || "No output prepared. Load a catalog and apply a scenario, then prepare a separate playlist for review. Nothing starts automatically."}`);
-  setText(ui["playback-draft-status"], !state.catalog ? "Load a catalog and apply a scenario before preparing output."
+  setText(ui["playback-draft-status"], liveControlsPlayer() ? "Release Live Party before preparing a fixed list."
+    : !state.catalog ? "Load a catalog and apply a scenario before preparing output."
     : state.draftDirty || state.simulationUncertain ? "Apply changes to synchronize your draft before Prepare or Start. Draft edits do not affect a static list already playing."
       : !state.catalog.playbackEligibleCount ? "No playback-eligible tracks in this catalog. Missing or shared path identities are skipped."
         : state.playbackUncertain || status === "uncertain" ? "Prepare and Start are blocked. Check preparation status or Release; neither action starts audio."
@@ -743,6 +933,7 @@ function resetPlayback() {
   state.playbackRevoked = false;
   state.playbackMessage = "";
   state.playbackReleaseRequested = false;
+  ui["playback-panel"].open = false;
   ui["playback-confirm"].checked = false;
   renderPlayback();
 }
@@ -793,12 +984,15 @@ async function releasePlayback() {
 
 function clearSimulator(message = "") {
   invalidatePlayback();
+  state.sourceOpen = false;
+  for (const id of ["live-info", "mix-tools", "taste-tools", "preview-tools"]) ui[id].open = false;
   state.catalog = null;
   state.catalogMessage = message;
   state.preferenceKeys = { artists: new Set(), genres: new Set() };
   state.simulation = null;
   state.draft = null;
   state.draftDirty = false;
+  state.manualDraftDirty = false;
   state.simulationUncertain = false;
   state.simulationMessage = "";
   state.guests = [];
@@ -920,6 +1114,7 @@ function renderSimulation() {
 function acceptSimulation(simulation, message, replaceEditor = true) {
   state.simulation = simulation;
   state.draftDirty = false;
+  state.manualDraftDirty = false;
   state.simulationUncertain = false;
   state.simulationMessage = message;
   if (replaceEditor) {
@@ -927,10 +1122,12 @@ function acceptSimulation(simulation, message, replaceEditor = true) {
     renderEditor();
   }
   renderSimulation();
-  connectionStatus("Connected. Simulation updated in app memory only; foobar2000 is unchanged.", "connected");
+  connectionStatus(liveRunning() ? "Live Party uses the applied crowd and settings for the next open spot."
+    : "Connected. Simulation updated in app memory only; foobar2000 is unchanged.", "connected");
 }
 
-function markDraftChanged() {
+function markDraftChanged(manual = true) {
+  if (manual) state.manualDraftDirty = true;
   ui["playback-confirm"].checked = false;
   state.draftDirty = true;
   updateSimulatorControls();
@@ -1139,8 +1336,8 @@ ui["cancel-catalog-button"].addEventListener("click", () => {
   updateControls();
 });
 
-ui["load-catalog-button"].addEventListener("click", () => {
-  if (state.operation !== null || !state.sessionToken || !state.selectedPlaylist
+function loadCatalog() {
+  if (state.operation !== null || liveControlsPlayer() || !state.sessionToken || !state.selectedPlaylist
     || state.selectionUncertain || state.disconnectUnconfirmed) return;
   const sourceId = state.selectedPlaylist.id;
   void runOperation("catalog", async () => {
@@ -1213,12 +1410,14 @@ ui["load-catalog-button"].addEventListener("click", () => {
       artists: new Set(catalog.artists.map(preferenceKey)), genres: new Set(catalog.genres.map(preferenceKey)),
     };
     renderCatalog();
-    acceptSimulation(simulation, "Catalog ready. Start with blank groups or host tastes, then Apply changes. The default preview uses source order and variety only; no audio.");
+    acceptSimulation(simulation, "Catalog ready. Start Live Party now or try the simulation first. The default preview uses source order and variety only.");
     renderPlaylists(ui["playlist-select"].value);
     renderSource();
-    return ui["catalog-status"];
+    return ui["live-status"];
   });
-});
+}
+
+ui["load-catalog-button"].addEventListener("click", loadCatalog);
 
 ui["prepare-playback-button"].addEventListener("click", () => {
   if (state.operation !== null || ui["prepare-playback-button"].disabled) return;
@@ -1296,12 +1495,23 @@ ui["add-group-button"].addEventListener("click", () => {
 });
 
 for (const [id, key] of [["policy", "policy"], ["host-influence", "hostInfluence"], ["variety", "variety"]]) {
-  ui[id].addEventListener(key === "policy" ? "change" : "input", () => {
+  function updateSetting() {
     if (state.operation !== null || !simulatorReady()) return;
     state.draft.settings[key] = key === "policy" ? ui[id].value : Number(ui[id].value);
-    markDraftChanged();
+    markDraftChanged(false);
+  }
+  if (key !== "policy") ui[id].addEventListener("input", updateSetting);
+  ui[id].addEventListener("change", () => {
+    updateSetting();
+    if (liveRunning() && !state.manualDraftDirty && !state.simulationUncertain && state.simulation) {
+      ui["scenario-form"].requestSubmit();
+    }
   });
 }
+
+ui["scenario-form"].addEventListener("invalid", (event) => {
+  if (ui["taste-tools"].contains(event.target)) ui["taste-tools"].open = true;
+}, true);
 
 ui["scenario-form"].addEventListener("submit", (event) => {
   event.preventDefault();
@@ -1311,7 +1521,7 @@ ui["scenario-form"].addEventListener("submit", (event) => {
   const selection = focused?.type === "text" ? [focused.selectionStart, focused.selectionEnd] : null;
   void runOperation("apply", async () => {
     const data = await request("/api/simulation", { method: "POST", body: state.draft });
-    acceptSimulation(readSimulation(data.simulation), "Changes applied. Simulated history is preserved and synchronized. Next records only the first preview track; nothing plays.");
+    acceptSimulation(readSimulation(data.simulation), "Changes applied. Simulated history is preserved. Simulate next track only advances this preview.");
     const target = document.getElementById(focusedId) ?? ui["apply-simulation-button"];
     if (selection && target.type === "text") target.setSelectionRange(...selection);
     return target;
@@ -1386,17 +1596,27 @@ ui["connection-form"].addEventListener("submit", (event) => {
   });
 });
 
+ui["change-source"].addEventListener("click", () => {
+  if (ui["change-source"].disabled) return;
+  state.sourceOpen = !state.sourceOpen;
+  updateControls();
+  if (state.sourceOpen) ui["playlist-select"].focus();
+});
+
 ui["playlist-select"].addEventListener("change", updateControls);
-ui["source-form"].addEventListener("submit", (event) => {
+ui["source-form"].addEventListener("submit", async (event) => {
   event.preventDefault();
   const candidate = candidatePlaylist();
-  if (
-    state.operation !== null || !state.sessionToken || state.selectionUncertain || state.disconnectUnconfirmed
-    || !candidate || candidate.itemCount === 0
-    || (state.selectedPlaylist !== null && String(candidate.id) === String(state.selectedPlaylist.id))
-  ) return;
+  const shortcut = event.submitter === ui["load-all-button"];
+  if (state.operation !== null || liveControlsPlayer() || !state.sessionToken || state.selectionUncertain
+    || state.disconnectUnconfirmed || !candidate || !candidate.itemCount
+    || (shortcut && (state.catalog || candidate !== allMusicPlaylist()))) return;
+  if (state.selectedPlaylist?.id === candidate.id) {
+    if (shortcut) loadCatalog();
+    return;
+  }
 
-  void runOperation("source", async () => {
+  await runOperation("source", async () => {
     const data = await request("/api/source", { method: "POST", body: { playlistId: candidate.id } });
     const selected = readPlaylist(data.selectedPlaylist);
     if (selected.itemCount === 0 || String(selected.id) !== String(candidate.id)
@@ -1411,10 +1631,11 @@ ui["source-form"].addEventListener("submit", (event) => {
     connectionStatus("Connected. Source selected in app memory only; foobar2000 is unchanged.", "connected");
     return ui["source-status"];
   });
+  if (shortcut && state.selectedPlaylist?.id === candidate.id && !state.catalog) loadCatalog();
 });
 
 ui["refresh-button"].addEventListener("click", () => {
-  if (state.operation !== null || !state.sessionToken || state.disconnectUnconfirmed) return;
+  if (state.operation !== null || liveControlsPlayer() || !state.sessionToken || state.disconnectUnconfirmed) return;
   const draftId = ui["playlist-select"].value;
   void runOperation("refresh", async () => {
     const data = await request("/api/playlists");
@@ -1442,6 +1663,8 @@ ui["refresh-button"].addEventListener("click", () => {
 ui["disconnect-button"].addEventListener("click", () => {
   if (state.operation !== null || !state.sessionToken) return;
   void runOperation("disconnect", async () => {
+    invalidateLiveRequests();
+    if (liveControlsPlayer()) state.liveUncertain = true;
     clearSimulator();
     const data = await request("/api/disconnect", { method: "POST", body: {} });
     if (data.disconnected !== true) throw invalidResponse();
